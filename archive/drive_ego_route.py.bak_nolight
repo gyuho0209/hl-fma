@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""
+Ego(아이오닉6)를 기록된 경로를 따라 자동 주행시키는 참가자 프로그램.
+Pure Pursuit(순수 추종) 조향 + P제어 속도.
+
+  python3 drive_ego_route.py path03.csv            # 기본 속도 12 m/s
+  python3 drive_ego_route.py path03.csv 8          # 목표 속도 8 m/s
+  python3 drive_ego_route.py path03.csv 12 --loop  # 끝나면 처음부터 반복
+
+VTD 00_HL_VTD 참가자 인터페이스(TCP 9910)를 쓴다.
+  서버 -> 클라 : 1109 B, 선두 24B = ego float x, y, z, h, p, r (관성좌표, h는 rad)
+  클라 -> 서버 :    9 B, float steeringTgt[rad] + float accelTgt[m/s^2] + uint8 turnSignal
+Ego의 기준점은 rear_axle_center 라서 Pure Pursuit을 그대로 쓸 수 있다.
+"""
+import socket, struct, sys, math, time, csv
+
+CSV_PATH  = sys.argv[1] if len(sys.argv) > 1 else "path03.csv"
+V_CRUISE  = float(sys.argv[2]) if len(sys.argv) > 2 and not sys.argv[2].startswith("-") else 12.0
+LOOP      = "--loop" in sys.argv
+
+WHEELBASE   = 2.95     # m, 아이오닉6
+LD_MIN      = 6.0      # m, 최소 전방주시거리
+LD_MAX      = 22.0     # m
+LD_GAIN     = 1.1      # Ld = LD_GAIN * v + LD_MIN
+STEER_LIMIT = 0.55     # rad, 앞바퀴 조향 한계
+A_LAT_MAX   = 2.5      # m/s^2, 곡선에서 허용할 횡가속도
+ACC_MAX     = 2.0      # m/s^2
+DEC_MAX     = -3.5     # m/s^2
+KP_SPEED    = 0.9
+GOAL_TOL    = 6.0      # m, 종점 도달 판정
+OFFTRACK    = 25.0     # m, 경로에서 이만큼 벗어나면 중단
+
+def load_path(p):
+    pts = []
+    with open(p) as f:
+        for row in csv.DictReader(f):
+            pts.append((float(row["x"]), float(row["y"])))
+    # 중복점 제거
+    out = [pts[0]]
+    for q in pts[1:]:
+        if math.hypot(q[0]-out[-1][0], q[1]-out[-1][1]) > 0.5:
+            out.append(q)
+    return out
+
+def norm(a):
+    while a >  math.pi: a -= 2*math.pi
+    while a < -math.pi: a += 2*math.pi
+    return a
+
+def curvature(path, i):
+    """세 점으로 국소 곡률 추정 [1/m]"""
+    if i <= 0 or i >= len(path)-1:
+        return 0.0
+    (x1,y1),(x2,y2),(x3,y3) = path[i-1], path[i], path[i+1]
+    a = math.hypot(x2-x1, y2-y1); b = math.hypot(x3-x2, y3-y2); c = math.hypot(x3-x1, y3-y1)
+    if a*b*c < 1e-6: return 0.0
+    area2 = abs((x2-x1)*(y3-y1) - (y2-y1)*(x3-x1))
+    return area2 / (a*b*c)
+
+path = load_path(CSV_PATH)
+print("경로 %d점 로드: 시작(%.1f, %.1f) -> 종점(%.1f, %.1f)"
+      % (len(path), path[0][0], path[0][1], path[-1][0], path[-1][1]))
+
+try:
+    s = socket.create_connection(("127.0.0.1", 9910), timeout=5)
+except OSError as e:
+    sys.exit("9910 접속 실패: %s  (VTD가 Init/Start 된 상태여야 함)" % e)
+s.settimeout(2.0)
+
+state = {"x": None, "y": 0.0, "h": 0.0, "t": 0.0}
+buf = b""
+
+def read_pose():
+    """최신 DataPacket 하나를 읽어 자세를 갱신"""
+    global buf
+    while True:
+        while len(buf) >= 1109:
+            pkt, buf = buf[:1109], buf[1109:]
+            if len(buf) < 1109:                       # 밀린 패킷은 버리고 최신만 사용
+                x, y, z, h, p, r = struct.unpack_from("<6f", pkt, 0)
+                state.update(x=x, y=y, h=h, t=time.time())
+                return True
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            return False
+        if not d:
+            return False
+        buf += d
+
+def send(steer, accel, signal=0):
+    steer = max(-STEER_LIMIT, min(STEER_LIMIT, steer))
+    accel = max(DEC_MAX, min(ACC_MAX, accel))
+    s.sendall(struct.pack("<ffB", steer, accel, signal))
+    return steer, accel
+
+# 첫 자세 수신까지 최대 30초 대기 (리로드 직후엔 데이터 재개가 늦을 수 있다)
+for _ in range(15):
+    if read_pose():
+        break
+else:
+    sys.exit("9910에서 자세 데이터를 못 받았습니다 (Init/Start 상태 확인)")
+idx, v, prev, misses = 0, 0.0, (state["x"], state["y"], state["t"]), 0
+t_start, last_log = time.time(), 0.0
+print("주행 시작. Ctrl+C 로 중단.")
+
+try:
+    while True:
+        if not read_pose():
+            misses += 1
+            if misses > 10:                     # 20초 넘게 무응답이면 포기
+                print("데이터 수신 끊김"); break
+            continue
+        misses = 0
+        x, y, h, t = state["x"], state["y"], state["h"], state["t"]
+
+        dt = t - prev[2]
+        if dt > 0.01:
+            v = 0.7*v + 0.3*(math.hypot(x-prev[0], y-prev[1]) / dt)   # 위치 미분 + 평활
+            prev = (x, y, t)
+
+        # 진행한 만큼 경로 인덱스 전진 (뒤로는 안 감)
+        best, bd = idx, 1e18
+        for j in range(idx, min(idx+80, len(path))):
+            d2 = (path[j][0]-x)**2 + (path[j][1]-y)**2
+            if d2 < bd: bd, best = d2, j
+        idx = best
+        lateral = math.sqrt(bd)
+
+        if lateral > OFFTRACK:
+            print("경로에서 %.1fm 이탈 -> 정지" % lateral); send(0.0, DEC_MAX); break
+
+        # 종점 도달?
+        if math.hypot(path[-1][0]-x, path[-1][1]-y) < GOAL_TOL and idx > len(path)-5:
+            print("종점 도달. 감속 정지."); 
+            for _ in range(120):
+                read_pose(); send(0.0, DEC_MAX); time.sleep(0.02)
+            if LOOP:
+                idx = 0; print("--loop: 처음부터 다시"); continue
+            break
+
+        # 전방주시점
+        Ld = max(LD_MIN, min(LD_MAX, LD_GAIN*v + LD_MIN))
+        tgt = len(path)-1
+        for j in range(idx, len(path)):
+            if math.hypot(path[j][0]-x, path[j][1]-y) >= Ld:
+                tgt = j; break
+        tx, ty = path[tgt]
+
+        alpha = norm(math.atan2(ty-y, tx-x) - h)
+        dist  = max(1e-3, math.hypot(tx-x, ty-y))
+        steer = math.atan2(2.0*WHEELBASE*math.sin(alpha), dist)
+
+        # 앞쪽 곡률로 목표속도 제한
+        kmax = max(curvature(path, min(j, len(path)-2)) for j in range(idx, min(idx+40, len(path)-1))) if idx < len(path)-2 else 0.0
+        v_t  = V_CRUISE if kmax < 1e-4 else max(3.0, min(V_CRUISE, math.sqrt(A_LAT_MAX/kmax)))
+        accel = KP_SPEED * (v_t - v)
+
+        st, ac = send(steer, accel)
+
+        if t - last_log > 1.0:
+            last_log = t
+            print("  wp %4d/%d | v %5.2f→%5.2f m/s | 조향 %+.3f rad | 횡오차 %4.1f m | 남은 %5.0f m"
+                  % (idx, len(path), v, v_t, st, lateral,
+                     sum(math.hypot(path[k+1][0]-path[k][0], path[k+1][1]-path[k][1])
+                         for k in range(idx, len(path)-1))))
+        time.sleep(0.02)
+except KeyboardInterrupt:
+    print("\n사용자 중단 - 제동")
+    for _ in range(50):
+        try: send(0.0, DEC_MAX)
+        except OSError: break
+        time.sleep(0.02)
+finally:
+    s.close()
+    print("종료 (총 %.0f초)" % (time.time()-t_start))

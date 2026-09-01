@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# pip 설치 없이도 도구를 실행한다.  사용법: ./bin/vtd <도구> [인자...]
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m vtd_tools "$@"

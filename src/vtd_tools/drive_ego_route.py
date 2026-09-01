@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""
+Ego(아이오닉6)를 기록된 경로를 따라 자동 주행시키는 참가자 프로그램.
+Pure Pursuit(순수 추종) 조향 + P제어 속도.
+
+  vtd drive_ego_route path03.csv            # 기본 속도 12 m/s
+  vtd drive_ego_route path03.csv 8          # 목표 속도 8 m/s
+  vtd drive_ego_route path03.csv 12 --loop  # 끝나면 처음부터 반복
+
+VTD 00_HL_VTD 참가자 인터페이스(TCP 9910)를 쓴다.
+  서버 -> 클라 : 1109 B, 선두 24B = ego float x, y, z, h, p, r (관성좌표, h는 rad)
+  클라 -> 서버 :    9 B, float steeringTgt[rad] + float accelTgt[m/s^2] + uint8 turnSignal
+Ego의 기준점은 rear_axle_center 라서 Pure Pursuit을 그대로 쓸 수 있다.
+"""
+import struct, sys, math, time, csv
+
+from vtd_tools import config, net, paths
+
+CSV_PATH  = paths.find(sys.argv[1] if len(sys.argv) > 1 else "path03.csv")
+V_CRUISE  = float(sys.argv[2]) if len(sys.argv) > 2 and not sys.argv[2].startswith("-") else 12.0
+LOOP      = "--loop" in sys.argv
+IGNORE_TL = "--ignore-lights" in sys.argv          # 신호 무시하고 달리기(예전 동작)
+# 경로별 파일이 있으면 그것을 쓴다: <경로>.stops.csv / <경로>.curv.csv
+# 없으면 기본 파일로 대체하는데, 그 기본 파일은 path03 용이다. 다른 경로에 쓰면
+# 정지선과 곡률이 '경로상 거리(station)' 로만 맞춰지므로 조용히 엉뚱한 곳을 가리킨다.
+# 그래서 대체할 때는 반드시 눈에 띄게 알린다.
+import os as _os
+_base = _os.path.splitext(CSV_PATH)[0]
+
+def _pick(suffix, fallback, what):
+    own = _base + suffix
+    if _os.path.exists(own):
+        return own
+    fb = paths.data(fallback)
+    print("!! %s 자료가 이 경로 전용이 아니다: %s 없음 -> %s 로 대체" % (what, _os.path.basename(own), fallback))
+    print("!!   station 으로만 맞추므로 경로가 다르면 엉뚱한 지점을 가리킨다.")
+    print("!!   만들려면: ./bin/vtd %s %s %s" % (
+        "make_route_stops" if suffix == ".stops.csv" else "route_curvature",
+        _os.path.basename(CSV_PATH), _os.path.basename(own)))
+    return fb
+
+STOPS_CSV = _pick(".stops.csv", "route_stops.csv", "정지선")
+CURV_CSV  = _pick(".curv.csv",  "route_curvature.csv", "도로 곡률")
+NO_CURV   = "--no-road-curv" in sys.argv   # 예전(경로 폴리라인) 곡률로 되돌리기
+
+WHEELBASE   = 2.95     # m, 아이오닉6
+LD_MIN      = 6.0      # m, 최소 전방주시거리
+LD_MAX      = 22.0     # m
+LD_GAIN     = 1.1      # Ld = LD_GAIN * v + LD_MIN
+LD_CURVE    = 0.5      # 코너에서는 Ld <= LD_CURVE * 도로반경 으로 제한
+LD_FLOOR    = 4.0      # m, 그래도 이보다 짧게는 안 본다
+LOOK_AHEAD_M= 15       # 점(≈m), Ld 를 정할 때 이만큼 앞의 곡률까지 본다
+V_MIN_CORNER= 2.5      # m/s, 코너 최저 허용속도
+LAT_WARN    = 0.6      # m, 횡오차가 이보다 커지면 스스로 보수적으로 전환
+LAT_LIMIT   = 2.0      # m, 이 정도 벗어나면 최대한 보수적으로
+STEER_LIMIT = 0.55     # rad, 앞바퀴 조향 한계
+A_LAT_MAX   = 2.5      # m/s^2, 곡선에서 허용할 횡가속도
+ACC_MAX     = 2.0      # m/s^2
+DEC_MAX     = -3.5     # m/s^2
+KP_SPEED    = 0.9
+GOAL_TOL    = 6.0      # m, 종점 도달 판정
+OFFTRACK    = 25.0     # m, 경로에서 이만큼 벗어나면 중단
+
+# --- 신호 처리 ---
+# 참가자 패킷 offset 1104 = int32 신호등 id, offset 1108 = uint8 신호 상태.
+# 공식 "인터페이스 API" 스펙의 상태 코드:
+#   0 미할당 · 1 적색 · 2 황색 · 3 녹색 · 4 좌회전 · 5 녹색+좌회전 · 6 점멸
+# 이 맵 실측(2026-09-01): 녹색은 5 로만 오고 3 은 한 번도 안 나왔다.
+# 주기도 시나리오와 일치(녹 15s / 황 3s / 적 18s). 그래서 3·4·5 를 모두 통과로 본다.
+#
+# id 는 '맵의 signal id' 가 아니라 'xodr controller id' 다 (2026-09-01 확정).
+#   근거: 주행 중 id=11 이 보고됐는데 맵에는 signal id 11 이 없다(7~14 결번).
+#         반면 controller id 11 은 존재하고 signal 54·55·58 을 관할한다.
+#   컨트롤러는 id 를 0/비0 으로만 쓰므로 주행에는 영향 없다.
+TL_RED, TL_YELLOW, TL_GREEN = {1}, {2}, {3, 4, 5}
+STOP_BEFORE = 3.0      # m, 정지선 앞 이만큼 여유를 두고 선다
+                       #    (너무 가까이 가면 신호 관할 구간을 벗어나 id=0 이 된다)
+PASSED_MARGIN = 3.0    # m, 정지선을 이만큼 지나면 '통과' 로 본다
+
+# --- 주변 object ---
+# 참가자 패킷 offset 24 부터 36B * 30슬롯 = object[30] (id=0 인 슬롯은 무효).
+# 필드 순서/크기는 "인터페이스 API" 문서(Object(Array=30) 항목) 기준이며,
+# New Player를 옆에 붙여서 실제로 받은 length/width/height가 RDB 실측치
+# (4.394 / 1.808 / 1.352)와 일치하는 것으로 오프셋과 필드 순서를 검증했다.
+OBJ_OFFSET = 24
+OBJ_SLOT   = 36
+OBJ_COUNT  = 30
+OBJ_FIELDS = struct.Struct("<Iffffffff")   # id, x,y,z, heading, speed, length,width,height
+
+# 패킷에는 종류를 알려주는 필드가 없다 (스펙에도 없고, 36B 가 위 9개로 꽉 찬다).
+# 대신 치수로 가른다. 2026-09-02 실측값:
+#     보행자(성인/어린이 동일) 0.60 x 0.70 x 1.80
+#     자전거                   1.90 x 0.65 x 1.10
+#     차량                     4.39 x 1.81 x 1.35
+#     라바콘(공사물)           0.30 x 0.30 x 0.32
+# 폭 0.70 -> 1.81, 높이 0.32 -> 1.10 처럼 간격이 넓어서 단순 규칙으로 충분하다.
+# 주의: 트럭/이륜차 등 실측 못 한 종류가 대회 맵에 있으면 다시 봐야 한다.
+def kind(o):
+    if o["width"]  >= 1.2:  return "차량"
+    if o["height"] <  0.6:  return "장애물"
+    if o["length"] <  1.2:  return "보행자"
+    return "이륜"
+
+def parse_objects(pkt):
+    """id!=0 인 슬롯만 dict 리스트로 반환. 좌표는 Ego와 동일한 월드 좌표계.
+    가까운 것부터 정렬돼 온다 (실측 확인)."""
+    out = []
+    for i in range(OBJ_COUNT):
+        oid, x, y, z, heading, speed, length, width, height = OBJ_FIELDS.unpack_from(pkt, OBJ_OFFSET + i*OBJ_SLOT)
+        if oid == 0:
+            continue
+        o = {"id": oid, "x": x, "y": y, "z": z, "heading": heading,
+             "speed": speed, "length": length, "width": width, "height": height}
+        o["kind"] = kind(o)
+        out.append(o)
+    return out
+BRAKE_COMFORT = 1.8    # m/s^2, 신호 감속에 쓸 감속도
+CREEP = 0.3            # m/s, 이 아래면 정지로 본다
+
+# --- 보행자 대응 ---
+# 자차 반폭 0.943 m (hl_vtd_config.json) + 여유. 통로 안에 들어오면 선다.
+PED_KINDS    = ("보행자", "이륜")
+PED_HALF_W   = 1.6     # m, 경로 중심에서 이 안쪽을 '내 통로' 로 본다
+PED_STOP_GAP = 4.0     # m, 보행자 앞 이만큼 남기고 선다
+PED_LOOK     = 40.0    # m, 이보다 먼 보행자는 무시
+PED_BRAKE    = 2.5     # m/s^2, 보행자 감속에 쓸 감속도 (신호보다 단호하게)
+
+# --- 선행차 대응 ---
+# 보행자와 달리 '서는' 게 아니라 '맞춰 가는' 것이다. 앞차가 달리면 그 속도로,
+# 앞차가 서면 차간을 두고 선다.
+# object 의 speed 는 스칼라 속력임을 실측 확인했다 (2026-09-02, 위치 미분과 대조).
+# RDB 의 speed.x 가 X성분인 것과 달라서 그대로 써도 된다.
+LEAD_HALF_W   = 1.8    # m, 이 안쪽이면 같은 차로로 본다 (옆/맞은편 차로는 걸러진다)
+LEAD_LOOK     = 60.0   # m
+LEAD_TIME_GAP = 1.6    # s, 유지할 차간 시간
+LEAD_MIN_GAP  = 6.0    # m, 정지 시 최소 차간 (중심 간 거리 기준. 앞뒤 반길이 합 약 4.6 m 포함)
+LEAD_BRAKE    = 2.5    # m/s^2
+
+# --- 통로 폭 ---
+# 고정 폭만 쓰면 넓은 물체를 놓친다. 예를 들어 LEAD_HALF_W=1.8 은 승용차(폭 1.8) 가
+# 횡 1.9 m 에 있을 때 무시하는데, 자차 반폭 0.943 + 상대 반폭 0.9 = 1.84 라 실제로는 스친다.
+# 그래서 '자차 반폭 + 상대 반폭 + 여유' 와 기존 상수 중 큰 쪽을 쓴다.
+# (기존 상수를 하한으로 두어 검증된 동작이 좁아지지 않게 한다)
+EGO_HALF_W  = 0.943    # m, hl_vtd_config.json 의 distLeftM/distRightM
+SIDE_MARGIN = 0.30     # m
+
+def corridor(o, floor):
+    return max(floor, EGO_HALF_W + o["width"] * 0.5 + SIDE_MARGIN)
+
+# --- 교착 ---
+STUCK_WARN = 10.0      # s, 이만큼 막혀 있으면 경고를 찍기 시작한다
+
+def load_path(p):
+    pts = []
+    with open(p) as f:
+        for row in csv.DictReader(f):
+            pts.append((float(row["x"]), float(row["y"]), float(row["traveled"])))
+    out = [pts[0]]
+    for q in pts[1:]:
+        if math.hypot(q[0]-out[-1][0], q[1]-out[-1][1]) > 0.5:
+            out.append(q)
+    return out
+
+def norm(a):
+    while a >  math.pi: a -= 2*math.pi
+    while a < -math.pi: a += 2*math.pi
+    return a
+
+def curvature3(path, i, j, k):
+    """세 점의 외접원 곡률 [1/m].  R = abc/(4K), K = area2/2  ->  k = 2*area2/(abc)"""
+    (x1,y1),(x2,y2),(x3,y3) = path[i][:2], path[j][:2], path[k][:2]
+    a = math.hypot(x2-x1, y2-y1); b = math.hypot(x3-x2, y3-y2); c = math.hypot(x3-x1, y3-y1)
+    if a*b*c < 1e-9:
+        return 0.0
+    area2 = abs((x2-x1)*(y3-y1) - (y2-y1)*(x3-x1))
+    return 2.0 * area2 / (a*b*c)
+
+
+def curvature_multiscale(path, i, bases=(2.0, 4.0, 8.0)):
+    """
+    여러 기선으로 재서 가장 큰 곡률을 쓴다.
+    짧은 기선은 급커브를, 긴 기선은 완만한 곡선을 잘 잡는다. 고정 기선은 한쪽을 놓친다.
+    """
+    st = path[i][2]
+    best = 0.0
+    for b in bases:
+        j = _idx_near(path, st - b)
+        k = _idx_near(path, st + b)
+        if j == i or k == i:
+            continue
+        best = max(best, curvature3(path, j, i, k))
+    return best
+
+
+def _idx_near(path, station):
+    lo, hi = 0, len(path) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if path[mid][2] < station:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+def load_curv(p):
+    """(station, radius) 목록. 기준선에서 3m 넘게 떨어진 매칭은 신뢰하지 않고 버린다."""
+    try:
+        rows = list(csv.DictReader(open(p)))
+    except OSError:
+        print("경고: %s 없음 -> 경로 폴리라인 곡률로 대체" % p)
+        return []
+    out = []
+    for r in rows:
+        if not r["radius"]:
+            continue
+        # lat 은 도로 기준선에서 경로까지의 거리다. 바깥 차선은 기준선에서 10 m 넘게
+        # 떨어질 수 있으므로 여기서 거르면 안 된다 (route_curvature.py 가 이미 12 m 로 제한).
+        if r["lat"] and abs(float(r["lat"])) > 12.0:
+            continue
+        out.append((float(r["station"]), float(r["radius"])))
+    out.sort()
+    # 중앙값 필터 (±3점) - 튀는 매칭 제거
+    sm = []
+    for i in range(len(out)):
+        w = sorted(x[1] for x in out[max(0, i-3):i+4])
+        sm.append((out[i][0], w[len(w)//2]))
+    return sm
+
+
+def load_stops(p):
+    try:
+        rows = list(csv.DictReader(open(p)))
+    except OSError:
+        print("경고: %s 없음 -> 신호 처리 비활성" % p)
+        return []
+    return sorted(float(r["station"]) for r in rows)
+
+
+path = load_path(CSV_PATH)
+stops = [] if IGNORE_TL else load_stops(STOPS_CSV)
+curv  = [] if NO_CURV else load_curv(CURV_CSV)
+
+
+def project_on_path(px, py, from_idx, span=70):
+    """(px,py) 를 경로에 투영해 (경로상 거리, 횡거리) 를 준다. 못 찾으면 (None, None).
+    현재 인덱스 앞쪽 span 구간만 본다 - 매 프레임 전 구간을 훑을 이유가 없다."""
+    best = (None, None, 1e18)
+    for i in range(from_idx, min(from_idx + span, len(path) - 1)):
+        ax, ay, sa = path[i]
+        bx, by, sb = path[i + 1]
+        dx, dy = bx - ax, by - ay
+        L2 = dx*dx + dy*dy
+        if L2 < 1e-12:
+            continue
+        u = max(0.0, min(1.0, ((px-ax)*dx + (py-ay)*dy) / L2))
+        cx, cy = ax + u*dx, ay + u*dy
+        d = math.hypot(px - cx, py - cy)
+        if d < best[2]:
+            best = (sa + u*(sb-sa), d, d)
+    return best[0], best[1]
+
+
+def road_radius(station, ahead=0.0):
+    """station 부터 ahead 앞까지의 최소 도로반경. 자료가 없으면 None."""
+    if not curv:
+        return None
+    lo, hi = station, station + ahead
+    best = None
+    for s_, r_ in curv:
+        if s_ < lo - 2.0:
+            continue
+        if s_ > hi + 2.0:
+            break
+        best = r_ if best is None else min(best, r_)
+    return best
+print("경로 %d점 로드: 시작(%.1f, %.1f) -> 종점(%.1f, %.1f)"
+      % (len(path), path[0][0], path[0][1], path[-1][0], path[-1][1]))
+print("정지선 %d곳 로드  (신호 처리 %s)" % (len(stops), "끔" if IGNORE_TL else "켬"))
+print("도로 곡률 %d점 로드  (%s)" % (len(curv), "경로 폴리라인 곡률 사용" if NO_CURV else "xodr 도로 곡률 참고"))
+
+
+def build_speed_profile(path):
+    """
+    경로 전체의 허용속도를 미리 만든다.
+      1) 각 점에서 곡률로 코너 한계속도  v = sqrt(a_lat / k)
+      2) 뒤에서 앞으로 전파해, 앞의 느린 지점까지 감속할 수 있는 속도로 낮춘다
+         v[i] = min(v[i], sqrt(v[i+1]^2 + 2*a_brake*ds))
+    고정된 '전방 몇 m' 같은 상수가 없다. 속도가 빠르면 자동으로 더 멀리 본다.
+    """
+    n = len(path)
+    kap = [0.0]*n
+    for i in range(n):
+        kap[i] = curvature_multiscale(path, i)
+        if curv:                                  # xodr 자료가 있으면 더 급한 쪽을 택한다
+            R = road_radius(path[i][2], 0.0)
+            if R and R > 0.1:
+                kap[i] = max(kap[i], 1.0/R)
+    v = [V_CRUISE]*n
+    for i in range(n):
+        if kap[i] > 1e-6:
+            v[i] = max(V_MIN_CORNER, min(V_CRUISE, math.sqrt(A_LAT_MAX / kap[i])))
+    for i in range(n-2, -1, -1):
+        ds = max(0.1, path[i+1][2] - path[i][2])
+        v[i] = min(v[i], math.sqrt(v[i+1]*v[i+1] + 2.0*abs(DEC_MAX)*0.8*ds))
+    return kap, v
+
+
+kappa_of, vplan = build_speed_profile(path)
+_slow = sum(1 for x in vplan if x < V_CRUISE - 0.05)
+print("속도 계획: %d/%d 점이 순항속도 미만, 최저 %.2f m/s" % (_slow, len(vplan), min(vplan)))
+
+state = {"x": None, "y": 0.0, "h": 0.0, "t": 0.0, "sig_id": 0, "sig_state": 0, "objects": []}
+buf = b""
+resync = False
+
+def _on_reconnect():
+    """재연결 직후엔 패킷 버퍼와 속도 추정을 버린다.
+
+    끊긴 동안 차는 계속 움직였는데 위치 미분으로 속도를 구하므로,
+    그대로 두면 큰 dt 때문에 속도가 엉뚱하게 나온다."""
+    global buf, resync
+    buf, resync = b"", True
+
+s = net.connect_or_exit(config.TASK_PORT, name="참가자", on_reconnect=_on_reconnect,
+                        hint="VTD가 Init/Start 된 상태여야 함")
+
+def read_pose():
+    """최신 DataPacket 하나를 읽어 자세를 갱신"""
+    global buf
+    while True:
+        while len(buf) >= 1109:
+            pkt, buf = buf[:1109], buf[1109:]
+            if len(buf) < 1109:                       # 밀린 패킷은 버리고 최신만 사용
+                x, y, z, h, p, r = struct.unpack_from("<6f", pkt, 0)
+                sig_id, = struct.unpack_from("<I", pkt, 1104)
+                sig_st, = struct.unpack_from("<B", pkt, 1108)
+                state.update(x=x, y=y, h=h, t=time.time(),
+                             sig_id=sig_id, sig_state=sig_st,
+                             objects=parse_objects(pkt))
+                return True
+        d = s.recv(65536)
+        if d is None:                             # 데이터 없음 또는 방금 재연결
+            return False
+        buf += d
+
+def send(steer, accel, signal=0):
+    steer = max(-STEER_LIMIT, min(STEER_LIMIT, steer))
+    accel = max(DEC_MAX, min(ACC_MAX, accel))
+    s.sendall(struct.pack("<ffB", steer, accel, signal))
+    return steer, accel
+
+# 첫 자세 수신까지 최대 30초 대기 (리로드 직후엔 데이터 재개가 늦을 수 있다)
+for _ in range(15):
+    if read_pose():
+        break
+else:
+    sys.exit("참가자 인터페이스에서 자세 데이터를 못 받았습니다 (Init/Start 상태 확인)")
+
+# 지금 위치에서 경로 인덱스를 잡는다.
+# 0 으로 고정하면 경로 중간에서 다시 띄웠을 때 즉시 이탈 판정으로 죽는다
+# (실측 2026-09-02: 258 m 지점에서 재기동 -> '경로에서 184.0m 이탈' -> 0초 종료).
+# 주행 중에는 뒤로 안 가려고 앞쪽 창만 보지만, 시작할 때는 기준이 없으니 전 구간을 본다.
+_bi, _bd = 0, 1e18
+for _j, _p in enumerate(path):
+    _d2 = (_p[0] - state["x"])**2 + (_p[1] - state["y"])**2
+    if _d2 < _bd:
+        _bd, _bi = _d2, _j
+_bd = math.sqrt(_bd)
+if _bd > OFFTRACK:
+    sys.exit("지금 위치가 경로에서 %.0f m 떨어져 있습니다 - 경로 파일이나 시나리오를 확인하세요" % _bd)
+if _bi > 0:
+    print("경로 %.0f m 지점에서 이어갑니다 (경로에서 %.2f m)" % (path[_bi][2], _bd))
+
+# 이어받는 경우 차가 이미 달리고 있다. 속도를 0 으로 시작하면 한 사이클 동안
+# 불필요한 가속이 나가므로, 재연결 때와 같이 그 지점의 계획 속도로 시작한다.
+idx, v, prev, misses = _bi, (vplan[_bi] if _bi > 0 else 0.0), (state["x"], state["y"], state["t"]), 0
+commit_pass = None      # 황색에 통과하기로 결정한 정지선 (그 선을 지날 때까지 유지)
+stuck_since, stuck_last = None, 0.0     # 교착 감지
+t_start, last_log = time.time(), 0.0
+print("주행 시작. Ctrl+C 로 중단.")
+
+try:
+    while True:
+        if not read_pose():
+            misses += 1
+            if misses > 10:                     # 20초 넘게 무응답이면 포기
+                print("데이터 수신 끊김"); break
+            continue
+        misses = 0
+        if resync:                              # 재연결 직후
+            resync = False
+            # 끊긴 동안에도 차는 계속 움직였다. 위치 미분으로 속도를 구하므로
+            # 큰 dt 로 만든 값은 버리고, 그 지점의 계획 속도로 다시 시작한다.
+            # (0 으로 시작하면 한 사이클 동안 불필요한 가속이 나간다)
+            v, prev = vplan[min(idx, len(vplan) - 1)], (state["x"], state["y"], state["t"])
+            print("재연결 - 속도 추정 재시작 v=%.1f m/s (재연결 %d회째)" % (v, s.reconnects))
+            continue
+        x, y, h, t = state["x"], state["y"], state["h"], state["t"]
+
+        dt = t - prev[2]
+        if dt > 0.01:
+            v = 0.7*v + 0.3*(math.hypot(x-prev[0], y-prev[1]) / dt)   # 위치 미분 + 평활
+            prev = (x, y, t)
+
+        # 진행한 만큼 경로 인덱스 전진 (뒤로는 안 감)
+        best, bd = idx, 1e18
+        for j in range(idx, min(idx+80, len(path))):
+            d2 = (path[j][0]-x)**2 + (path[j][1]-y)**2
+            if d2 < bd: bd, best = d2, j
+        idx = best
+        lateral = math.sqrt(bd)
+
+        if lateral > OFFTRACK:
+            print("경로에서 %.1fm 이탈 -> 정지" % lateral); send(0.0, DEC_MAX); break
+
+        # 종점 도달?
+        if math.hypot(path[-1][0]-x, path[-1][1]-y) < GOAL_TOL and idx > len(path)-5:
+            print("종점 도달. 감속 정지."); 
+            for _ in range(120):
+                read_pose(); send(0.0, DEC_MAX); time.sleep(0.02)
+            if LOOP:
+                idx = 0; print("--loop: 처음부터 다시"); continue
+            break
+
+        # 전방주시점 - 곡률과 현재 추종상태에 따라 매 프레임 다시 정한다
+        station_now = path[idx][2]
+        # 현재 지점의 곡률만 보면 직선에서 급커브로 갑자기 바뀔 때 늦게 꺾는다.
+        # (실측 2026-09-02: 경로 577 m 에서 R=108 이라 Ld=13.9 로 멀리 보다가,
+        #  581 m 부터 R=11 로 꺾이는 구간에서 횡오차가 1.14 m 까지 벌어졌다)
+        # 그래서 앞쪽 LOOK_AHEAD_M 안의 가장 급한 곡률에 미리 맞춘다.
+        k_here = max(kappa_of[idx:min(idx + LOOK_AHEAD_M, len(kappa_of))], default=0.0)
+        R_here = (1.0 / k_here) if k_here > 1e-6 else None
+        Ld = max(LD_MIN, min(LD_MAX, LD_GAIN*v + LD_MIN))
+        if R_here is not None:
+            Ld = max(LD_FLOOR, min(Ld, LD_CURVE * R_here))
+        # 경로에서 벌어지고 있으면 더 짧게 본다 (모르는 상황에서도 스스로 조여든다)
+        if lateral > LAT_WARN:
+            f = max(0.40, 1.0 - (lateral - LAT_WARN) / LAT_LIMIT)
+            Ld = max(LD_FLOOR, Ld * f)
+        tgt = len(path)-1
+        for j in range(idx, len(path)):
+            if math.hypot(path[j][0]-x, path[j][1]-y) >= Ld:
+                tgt = j; break
+        tx, ty = path[tgt][:2]
+
+        alpha = norm(math.atan2(ty-y, tx-x) - h)
+        dist  = max(1e-3, math.hypot(tx-x, ty-y))
+        steer = math.atan2(2.0*WHEELBASE*math.sin(alpha), dist)
+
+        # 목표속도: 미리 만든 속도 계획 (곡률 + 감속 후방전파). 고정 전방거리 없음.
+        v_t = vplan[idx]
+        if lateral > LAT_WARN:
+            f = max(0.35, 1.0 - (lateral - LAT_WARN) / LAT_LIMIT)
+            v_t = max(V_MIN_CORNER, v_t * f)
+
+        # ---- 신호 처리 ----
+        station = path[idx][2]                 # 경로상 현재 위치 [m]
+        sig_id, sig_st = state["sig_id"], state["sig_state"]
+        tl_note = ""
+        if stops and sig_id:
+            ahead = [t for t in stops if t - station > -PASSED_MARGIN]
+            if commit_pass is not None and station > commit_pass + PASSED_MARGIN:
+                commit_pass = None                      # 그 정지선을 지났으니 해제
+            if ahead and commit_pass == ahead[0]:
+                tl_note = " [황색 통과중]"
+            elif ahead:
+                dist = ahead[0] - STOP_BEFORE - station
+                if sig_st in TL_RED or sig_st in TL_YELLOW:
+                    if dist <= 0.8:
+                        v_t = 0.0
+                        tl_note = " [정지선 대기]"
+                    else:
+                        # 황색인데 이미 너무 가까우면 급제동 대신 통과 (딜레마 존)
+                        need = v*v / (2.0*abs(DEC_MAX))
+                        if sig_st in TL_YELLOW and dist < need:
+                            commit_pass = ahead[0]      # 한 번 통과 결정하면 번복하지 않는다
+                            tl_note = " [황색 통과]"
+                        else:
+                            # 목표속도: 여유롭게 감속하되, 가까워지면 확실히 0 으로 수렴시킨다
+                            v_t = min(v_t, math.sqrt(2.0*BRAKE_COMFORT*dist))
+                            if dist < 10.0:
+                                v_t = min(v_t, dist * 0.55)     # 선형 테이퍼
+                            tl_note = " [%s 감속 %.1fm]" % ("적색" if sig_st in TL_RED else "황색", dist)
+                elif sig_st in TL_GREEN and dist < 60:
+                    tl_note = " [녹색]"
+
+        # ---- 보행자(무단횡단) 대응 ----
+        # 신호를 지키는 보행자는 신호 로직이 이미 막아준다(적색이면 어차피 선다).
+        # 남는 건 신호와 무관하게 경로로 들어오는 경우뿐이라, 횡단보도가 아니라
+        # '내 경로를 침범하는가' 만 본다. 회피는 하지 않고 제동만 한다 -
+        # 조향으로 피하면 차선이탈 -> 리스폰이라 감점보다 시간 손실이 크다.
+        ped_note = ""
+        for o in state["objects"]:
+            if o["kind"] not in PED_KINDS:
+                continue
+            s_o, d_o = project_on_path(o["x"], o["y"], idx)
+            if s_o is None:
+                continue
+            gap = s_o - station
+            if not (0.0 < gap < PED_LOOK):
+                continue
+            # 내가 그 지점에 닿기까지 걸리는 시간 동안 보행자가 옆으로 올 수 있는 거리를
+            # 통로 폭에 더한다. 멀수록 넓게 보므로 뛰어들기를 미리 잡는다.
+            reach = corridor(o, PED_HALF_W) + o["speed"] * (gap / max(v, 1.0))
+            if abs(d_o) > reach:
+                continue
+            v_t = min(v_t, math.sqrt(2.0 * PED_BRAKE * max(0.0, gap - PED_STOP_GAP)))
+            ped_note = " [%s %.0fm 횡%.1fm]" % (o["kind"], gap, abs(d_o))
+            break                                  # 배열이 가까운 순이라 첫 건이 가장 급하다
+
+        # ---- 선행차 대응 ----
+        # 앞차 속도까지 LEAD_BRAKE 로 줄일 수 있는 최대 속도로 목표를 깎는다.
+        #   차간이 원하는 만큼이면 -> 앞차 속도로 수렴 (추종)
+        #   차간이 모자라면       -> 앞차보다 느리게 (벌린다)
+        #   앞차가 서 있으면      -> 0 으로 수렴 (LEAD_MIN_GAP 뒤에 정지)
+        lead_note = ""
+        for o in state["objects"]:
+            if o["kind"] != "차량":
+                continue
+            s_o, d_o = project_on_path(o["x"], o["y"], idx)
+            if s_o is None or abs(d_o) > corridor(o, LEAD_HALF_W):
+                continue                           # 옆 차로/맞은편은 걸러진다
+            gap = s_o - station
+            if not (0.0 < gap < LEAD_LOOK):
+                continue
+            want = LEAD_MIN_GAP + LEAD_TIME_GAP * v
+            v_t = min(v_t, math.sqrt(max(0.0, o["speed"]**2 + 2.0*LEAD_BRAKE*(gap - want))))
+            lead_note = " [앞차 %.0fm %.1fm/s]" % (gap, o["speed"])
+            break
+
+        # ---- 교착 감지 ----
+        # 앞차나 보행자가 안 비키면 무한정지한다. 15분 제한에서 이건 미완주로 직결된다.
+        # 자동으로 뚫는 방법은 없다 - 차로 폭 3.0 m 에서 승용차(1.8 m)가 막으면
+        # 남는 폭이 1.2 m 라 자차 1.886 m 가 물리적으로 못 지나간다(실측).
+        # 지나가려면 옆 차로로 나가야 하고, 그건 별도 기능이다(proposal/ 우회 계획).
+        # 그래서 여기서는 '신호 때문에 선 것'과 구분해 크게 알리기만 한다.
+        # 시간 누적과 경고 출력을 나눈다. 막힌 채로 신호가 적색으로 한 바퀴 돌면
+        # '신호 때문'이 되어 타이머가 되감기는데, 차는 여전히 막혀 있다.
+        # 그래서 누적은 계속하고 출력만 신호가 안 잡을 때 한다.
+        blocker = (ped_note or lead_note).strip()
+        sig_holds = ("대기" in tl_note) or ("감속" in tl_note)
+        if v < CREEP and v_t <= CREEP and blocker:
+            if stuck_since is None:
+                stuck_since = t
+            held = t - stuck_since
+            if held > STUCK_WARN and not sig_holds and t - stuck_last > 3.0:
+                stuck_last = t
+                print("!! %.0f초째 막혀 있다 %s - 신호는 %s"
+                      % (held, blocker, "없음(id=0)" if not sig_id else "id=%d 상태%d" % (sig_id, sig_st)))
+                print("!!   비켜주지 않으면 못 지나간다. 횡방향 회피는 구현돼 있지 않다.")
+                print("!!   15분 제한이면 Ctrl+C 로 끊고 상황을 눈으로 확인할 것.")
+        else:
+            stuck_since = None
+
+        accel = KP_SPEED * (v_t - v)
+        if v_t < v:                            # 감속이 필요하면 더 단호하게
+            accel = 1.8 * (v_t - v)
+        if v_t <= CREEP:
+            # 이 아래는 정지로 본다. 0.05 로 잡았더니 앞차 6 m 뒤에서 목표속도가
+            # 0.00 <-> 0.16 을 오가며 차가 조금씩 기어나갔다. CREEP(0.3) 로 올려 잡는다.
+            accel = DEC_MAX                    # 정지 유지
+
+        st, ac = send(steer, accel)
+
+        if t - last_log > 1.0:
+            last_log = t
+            names = {0: "소등", 1: "적", 2: "황", 3: "녹", 4: "좌", 5: "녹살", 6: "점멸"}
+            objs = state["objects"]
+            near = ",".join("%s%.0fm" % (o["kind"], math.hypot(o["x"]-x, o["y"]-y))
+                            for o in objs[:3]) or "-"
+            print("  %6.0fm | v %5.2f→%5.2f | R %6s | Ld %4.1f | 조향 %+.3f | 횡오차 %4.2f m | 신호 %s(id=%d)%s | 주변 %d: %s"
+                  % (path[idx][2], v, v_t,
+                     ("%.0f" % R_here) if R_here is not None else "-",
+                     Ld, st, lateral,
+                     names.get(state["sig_state"], "?" ), state["sig_id"],
+                     tl_note + ped_note + lead_note,
+                     len(objs), near))
+        time.sleep(0.02)
+except KeyboardInterrupt:
+    print("\n사용자 중단 - 제동")
+    for _ in range(50):
+        try: send(0.0, DEC_MAX)
+        except OSError: break
+        time.sleep(0.02)
+finally:
+    s.close()
+    print("종료 (총 %.0f초)" % (time.time()-t_start))

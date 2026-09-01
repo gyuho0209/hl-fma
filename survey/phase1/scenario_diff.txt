@@ -1,0 +1,43 @@
+--- /home/auto/VIRES/VTD.2025.2/Data/Projects/SampleProject/Scenarios/HL_FMA_VTD_LivingLab.xml	2026-08-19 19:05:56.614500769 +0900
++++ /home/auto/VIRES/VTD.2025.2/Data/Projects/SampleProject/Scenarios/HL_FMA_VTD_LivingLab_EgoRoute.xml	2026-08-24 15:12:03.363668673 +0900
+@@ -18,23 +18,18 @@
+             <Waypoint PathOption="shortest" s="3.1922655660090534e+01" TrackId="1602"/>
+             <Waypoint PathOption="shortest" s="1.2498936251195579e+02" TrackId="126"/>
+         </Path>
++        <Path Name="Path03" PathId="3">
++            <Waypoint PathOption="shortest" s="0.0000000000000000e+00" TrackId="30"/>
++            <Waypoint PathOption="shortest" s="2.0000000000000003e+02" TrackId="3113"/>
++        </Path>
+         <Player>
+             <Description Driver="DefaultDriver" Control="external" AdaptDriverToVehicleType="true" Type="HyundaiIoniq6_23_White" Name="Ego"/>
+             <Init>
+-                <Speed Value="2.7777777777777777e+00"/>
++                <Speed Value="0.0000000000000000e+00"/>
+                 <PosRoute/>
+-                <PathRef StartS="0.0000000000000000e+00" EndAction="continue" TargetS="1.6465568171641218e+02" StartLane="1" PathId="2"/>
++                <PathRef StartS="0.0000000000000000e+00" EndAction="stop" TargetS="5.0000000000000000e+03" StartLane="-1" PathId="3"/>
+             </Init>
+         </Player>
+-        <PlayerActions Player="Ego">
+-            <Action Name="">
+-                <PosAbsolute CounterID="" CounterComp="COMP_EQ" Radius="5.0000000000000000e+00" X="5.1830204340136709e+02" Y="-3.2727752773802325e+02" NetDist="false" CounterVal="0" Pivot="Ego"/>
+-                <SpeedChange Rate="4.0000000000000000e+00" Target="1.3333333333333332e+01" Force="true" ExecutionTimes="1" ActiveOnEnter="true" DelayTime="0.0000000000000000e+00"/>
+-            </Action>
+-            <Action Name="">
+-                <PosAbsolute CounterID="" CounterComp="COMP_EQ" Radius="5.0000000000000000e+00" X="5.2101806640625000e+02" Y="-3.3600509643554688e+02" NetDist="false" CounterVal="0" Pivot="Ego"/>
+-            </Action>
+-        </PlayerActions>
+     </TrafficControl>
+     <MovingObjectsControl>
+         <PathShape ShapeId="1" ShapeType="polyline" Closed="false" Name="PathShape01">
+@@ -49,10 +44,6 @@
+             <Waypoint X="5.2158734130859375e+02" Y="-4.0092837524414062e+02" Options="0x00000000" Z="4.1700000000000003e+01" Weight="1.0000000000000000e+00" Yaw="2.1544320035229387e+00" Pitch="6.1133681600785001e+00" Roll="0.0000000000000000e+00" Time="0.0000000000000000e+00"/>
+             <Waypoint X="5.1414709472656250e+02" Y="-3.8966171264648438e+02" Options="0x00000000" Z="4.4015111406939745e+01" Weight="1.0000000000000000e+00" Yaw="2.1544320035229387e+00" Pitch="6.1133681600785001e+00" Roll="0.0000000000000000e+00" Time="0.0000000000000000e+00"/>
+         </PathShape>
+-        <Character CharacterType="bicycle_adult" Class="pedestrian" Appearance="default" Name="New Character">
+-            <StartPosAbs X="5.2132330322265625e+02" Y="-3.2838922119140625e+02" Z="4.2068389861824826e+01" Direction="0.0000000000000000e+00"/>
+-        </Character>
+-        <CharacterActions Character="New Character"/>
+     </MovingObjectsControl>
+     <LightSigns>
+         <SignalController Id="1" DelayRef="-1" Delay="0.0000000000000000e+00">
