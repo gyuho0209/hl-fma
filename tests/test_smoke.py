@@ -4,6 +4,8 @@
     python3 -m unittest discover -s tests -v
 """
 import csv
+import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,45 @@ class TestLayout(unittest.TestCase):
     def test_dispatcher_lists_tools(self):
         self.assertIn("xodr_signals", tools())
         self.assertNotIn("paths", tools())
+
+
+class TestPacketLog(unittest.TestCase):
+    """--log 로 남긴 패킷 덤프를 probe_obj 가 그대로 되읽는가 (사전테스트 자료 수집용)."""
+
+    PKT, SLOT, OFF = 1109, 36, 24
+    F = struct.Struct("<Iffffffff")
+
+    def _dump(self, path, frames=4):
+        """차량·보행자·라바콘 하나씩 든 프레임을 frames 개 쓴다."""
+        objs = [(7, 4.394, 1.808, 1.352), (9, 0.60, 0.70, 1.80), (11, 0.30, 0.30, 0.32)]
+        with open(path, "wb") as f:
+            for n in range(frames):
+                pkt = bytearray(self.PKT)
+                struct.pack_into("<6f", pkt, 0, 10.0 * n, 0.0, 0.0, 0.0, 0.0, 0.0)
+                for k, (oid, L, W, H) in enumerate(objs):
+                    self.F.pack_into(pkt, self.OFF + k * self.SLOT,
+                                     oid, 20.0 + 10.0 * n, 0.0, 0.0, 0.0, 0.0, L, W, H)
+                struct.pack_into("<I", pkt, 1104, 5)
+                pkt[1108] = 1
+                f.write(pkt)
+        return len(objs)
+
+    def test_csv_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "obj.bin"
+            n_obj = self._dump(log, frames=4)
+            r = subprocess.run([sys.executable, "-m", "vtd_tools", "probe_obj", str(log), "--csv"],
+                               capture_output=True, text=True,
+                               env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rows = list(csv.DictReader(r.stdout.splitlines()))
+
+        self.assertEqual(len(rows), 4 * n_obj, "프레임x슬롯 수가 안 맞는다\n" + r.stdout[:400])
+        self.assertEqual([x["kind"] for x in rows[:3]], ["차량", "보행자", "장애물"])
+        self.assertEqual(rows[0]["ego_x"], "0.000")
+        self.assertEqual(rows[-1]["ego_x"], "30.000", "마지막 프레임이 안 읽혔다")
+        # 거리는 ego 와 물체가 같은 속도로 가므로 모든 프레임에서 20 m 로 같아야 한다
+        self.assertTrue(all(x["dist"] == "20.000" for x in rows if x["id"] == "7"), rows[:4])
 
 
 class TestDataFiles(unittest.TestCase):

@@ -42,6 +42,15 @@ def _pick(suffix, fallback, what):
 STOPS_CSV = _pick(".stops.csv", "route_stops.csv", "정지선")
 CURV_CSV  = _pick(".curv.csv",  "route_curvature.csv", "도로 곡률")
 NO_CURV   = "--no-road-curv" in sys.argv   # 예전(경로 폴리라인) 곡률로 되돌리기
+# --log <파일> : 받은 9910 패킷을 통째로 남긴다 (사전테스트 자료 수집용).
+# 화면 로그는 1초에 한 줄, 가까운 3개만 찍으므로 원본이 남지 않는다. 원본을 그대로
+# 두면 지금 안 읽는 필드까지 나중에 다시 볼 수 있다. 읽기: vtd probe_obj <파일> --csv
+LOG_PATH = None
+for _i, _a in enumerate(sys.argv):
+    if _a == "--log" and _i + 1 < len(sys.argv):
+        LOG_PATH = sys.argv[_i + 1]
+# 이어붙이기다. 중간에 끊고 다시 띄워도 앞의 자료가 안 날아간다.
+LOG_FILE = open(LOG_PATH, "ab") if LOG_PATH else None
 
 WHEELBASE   = 2.95     # m, 아이오닉6
 LD_MIN      = 6.0      # m, 최소 전방주시거리
@@ -155,6 +164,8 @@ def load_path(p):
     with open(p) as f:
         for row in csv.DictReader(f):
             pts.append((float(row["x"]), float(row["y"]), float(row["traveled"])))
+    if not pts:
+        sys.exit("경로 파일에 점이 없습니다: %s" % p)
     out = [pts[0]]
     for q in pts[1:]:
         if math.hypot(q[0]-out[-1][0], q[1]-out[-1][1]) > 0.5:
@@ -228,12 +239,21 @@ def load_curv(p):
 
 
 def load_stops(p):
+    """신호가 딸린 정지선만 쓴다.
+
+    make_route_stops 는 신호 없는 정지선까지 함께 적는다(2.8km 코스에서 27곳 중 14곳).
+    그걸 그대로 읽으면 ahead[0] 이 엉뚱한 정지선을 가리켜, 관계없는 교차로의 적색에
+    수백 m 앞에서 서거나 반대로 진짜 신호 정지선이 가려진다.
+    signalized 컬럼이 없는 옛 파일은 예전처럼 전부 쓴다."""
     try:
         rows = list(csv.DictReader(open(p)))
     except OSError:
         print("경고: %s 없음 -> 신호 처리 비활성" % p)
         return []
-    return sorted(float(r["station"]) for r in rows)
+    out = sorted(float(r["station"]) for r in rows if r.get("signalized", "1") == "1")
+    if len(out) != len(rows):
+        print("정지선 %d곳 중 신호 없는 %d곳 제외" % (len(rows), len(rows) - len(out)))
+    return out
 
 
 path = load_path(CSV_PATH)
@@ -260,6 +280,20 @@ def project_on_path(px, py, from_idx, span=70):
     return best[0], best[1]
 
 
+def snap_index(px, py, from_idx=0):
+    """지금 위치에 가장 가까운 경로 인덱스와 그 거리.
+
+    주행 루프는 인덱스를 한 프레임에 80점까지만 미는데, 그 창을 안 쓰고 끝까지 훑는다.
+    시작할 때(from_idx=0)와 재연결 뒤에 쓴다 - 둘 다 '지금 어디냐' 를 창 없이
+    다시 잡아야 하는 경우다. 뒤로는 안 가므로 재연결 때는 현재 인덱스부터 본다."""
+    bi, bd = from_idx, 1e18
+    for j in range(from_idx, len(path)):
+        d2 = (path[j][0] - px)**2 + (path[j][1] - py)**2
+        if d2 < bd:
+            bd, bi = d2, j
+    return bi, math.sqrt(bd)
+
+
 def road_radius(station, ahead=0.0):
     """station 부터 ahead 앞까지의 최소 도로반경. 자료가 없으면 None."""
     if not curv:
@@ -277,6 +311,8 @@ print("경로 %d점 로드: 시작(%.1f, %.1f) -> 종점(%.1f, %.1f)"
       % (len(path), path[0][0], path[0][1], path[-1][0], path[-1][1]))
 print("정지선 %d곳 로드  (신호 처리 %s)" % (len(stops), "끔" if IGNORE_TL else "켬"))
 print("도로 곡률 %d점 로드  (%s)" % (len(curv), "경로 폴리라인 곡률 사용" if NO_CURV else "xodr 도로 곡률 참고"))
+if LOG_FILE:
+    print("패킷 원본 기록: %s  (읽기: vtd probe_obj %s --csv)" % (LOG_PATH, LOG_PATH))
 
 
 def build_speed_profile(path):
@@ -330,6 +366,8 @@ def read_pose():
     while True:
         while len(buf) >= 1109:
             pkt, buf = buf[:1109], buf[1109:]
+            if LOG_FILE:
+                LOG_FILE.write(pkt)                   # 제어에 안 쓴 밀린 패킷도 남긴다
             if len(buf) < 1109:                       # 밀린 패킷은 버리고 최신만 사용
                 x, y, z, h, p, r = struct.unpack_from("<6f", pkt, 0)
                 sig_id, = struct.unpack_from("<I", pkt, 1104)
@@ -350,22 +388,20 @@ def send(steer, accel, signal=0):
     return steer, accel
 
 # 첫 자세 수신까지 최대 30초 대기 (리로드 직후엔 데이터 재개가 늦을 수 있다)
-for _ in range(15):
-    if read_pose():
-        break
-else:
-    sys.exit("참가자 인터페이스에서 자세 데이터를 못 받았습니다 (Init/Start 상태 확인)")
+try:
+    for _ in range(15):
+        if read_pose():
+            break
+    else:
+        sys.exit("참가자 인터페이스에서 자세 데이터를 못 받았습니다 (Init/Start 상태 확인)")
+except net.ConnectionLost as e:
+    sys.exit("%s" % e)
 
 # 지금 위치에서 경로 인덱스를 잡는다.
 # 0 으로 고정하면 경로 중간에서 다시 띄웠을 때 즉시 이탈 판정으로 죽는다
 # (실측 2026-09-02: 258 m 지점에서 재기동 -> '경로에서 184.0m 이탈' -> 0초 종료).
 # 주행 중에는 뒤로 안 가려고 앞쪽 창만 보지만, 시작할 때는 기준이 없으니 전 구간을 본다.
-_bi, _bd = 0, 1e18
-for _j, _p in enumerate(path):
-    _d2 = (_p[0] - state["x"])**2 + (_p[1] - state["y"])**2
-    if _d2 < _bd:
-        _bd, _bi = _d2, _j
-_bd = math.sqrt(_bd)
+_bi, _bd = snap_index(state["x"], state["y"])
 if _bd > OFFTRACK:
     sys.exit("지금 위치가 경로에서 %.0f m 떨어져 있습니다 - 경로 파일이나 시나리오를 확인하세요" % _bd)
 if _bi > 0:
@@ -389,11 +425,16 @@ try:
         misses = 0
         if resync:                              # 재연결 직후
             resync = False
-            # 끊긴 동안에도 차는 계속 움직였다. 위치 미분으로 속도를 구하므로
-            # 큰 dt 로 만든 값은 버리고, 그 지점의 계획 속도로 다시 시작한다.
-            # (0 으로 시작하면 한 사이클 동안 불필요한 가속이 나간다)
-            v, prev = vplan[min(idx, len(vplan) - 1)], (state["x"], state["y"], state["t"])
-            print("재연결 - 속도 추정 재시작 v=%.1f m/s (재연결 %d회째)" % (v, s.reconnects))
+            # 끊긴 동안에도 차는 계속 움직였다. 인덱스부터 지금 위치에서 다시 잡는다.
+            # 그대로 두면 전진 창(80점)이 못 따라잡아 허위 이탈로 끝난다
+            # (실측: 11초 단절 -> 132 m 전진 -> '경로에서 53.1m 이탈 -> 정지').
+            # 속도도 마찬가지다. 위치 미분으로 구하므로 큰 dt 로 만든 값은 버리고
+            # 그 지점의 계획 속도로 다시 시작한다 (0 으로 시작하면 헛가속이 한 번 나간다).
+            idx, _d = snap_index(state["x"], state["y"], idx)
+            v, prev = vplan[idx], (state["x"], state["y"], state["t"])
+            print("재연결 - 경로 %.0f m 지점에서 재개 (경로에서 %.2f m) "
+                  "속도 추정 재시작 v=%.1f m/s (%d회째)"
+                  % (path[idx][2], _d, v, s.reconnects))
             continue
         x, y, h, t = state["x"], state["y"], state["h"], state["t"]
 
@@ -576,6 +617,10 @@ try:
                      tl_note + ped_note + lead_note,
                      len(objs), near))
         time.sleep(0.02)
+except net.ConnectionLost as e:
+    print("\n!! %s" % e)
+    print("!!   VTD 가 살아 있는지 확인하고 같은 명령으로 다시 띄우면 이 지점에서 이어간다.")
+    print("!!   시나리오는 리로드하지 말 것 - Ego 가 출발점으로 돌아간다.")
 except KeyboardInterrupt:
     print("\n사용자 중단 - 제동")
     for _ in range(50):
@@ -584,4 +629,7 @@ except KeyboardInterrupt:
         time.sleep(0.02)
 finally:
     s.close()
+    if LOG_FILE:
+        LOG_FILE.close()
+        print("패킷 원본 %.1f MB 기록: %s" % (_os.path.getsize(LOG_PATH) / 1e6, LOG_PATH))
     print("종료 (총 %.0f초)" % (time.time()-t_start))

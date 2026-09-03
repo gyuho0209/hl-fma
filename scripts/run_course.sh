@@ -29,7 +29,9 @@ if [ -z "$SRC" ]; then
 fi
 [ -f "$SRC" ] || { echo "!! 입력 파일이 없다: $SRC"; exit 1; }
 
-BASE="${SRC%.csv}"
+# 절대경로로 만들어 넘긴다. paths.out() 은 구분자 없는 이름을 무조건 data/ 로 돌리므로,
+# 맨이름(course.csv)으로 부르면 산출물이 data/ 로 가고 아래 점검은 cwd 에서 찾다 깨진다.
+BASE="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC" .csv)"
 ROUTE="$BASE.route.csv"
 T0=$(date +%s)
 say() { printf '\n=== %s  (%ds 경과) ===\n' "$1" "$(( $(date +%s) - T0 ))"; }
@@ -42,6 +44,12 @@ say "1/4  경로 생성"
     "대응: 그 구간 waypoint 를 도로 쪽으로 몇 m 옮겨 다시 돌린다."
 
 say "2/4  정지선 추출"
+# 맵에서 정지선·신호 원본부터 다시 뽑는다 (둘이 합쳐 1.4초).
+# 이 둘은 맵에서 나오는 파일인데 여기서 안 만들면 data/ 의 옛 맵 것이 그대로 쓰인다.
+# 대회 맵이 다르면 정지선이 통째로 어긋나고 아무도 모른다. 캐시를 믿느니 매번 만든다.
+"$VTD" xodr_stoplines && "$VTD" xodr_signals || die "맵에서 정지선/신호를 못 뽑았다" \
+    "VTD_XODR (또는 config.toml 의 [vtd] xodr) 가 대회 맵을 가리키는지 확인할 것." \
+    "지금 값 보기:  PYTHONPATH=src python3 -m vtd_tools.config"
 "$VTD" make_route_stops "$ROUTE" "$BASE.route.stops.csv" || die "정지선 추출 실패" \
     "대응: 이 파일 없이도 달릴 수는 있다. --ignore-lights 로 신호를 끄고 주행."
 
@@ -78,7 +86,9 @@ print("  waypoint 가 경로에서 벗어난 최대 거리: %.2f m" % worst)
 try:
     rows = list(csv.DictReader(open(stops)))
     n_sig = sum(1 for r in rows if r["signalized"] == "1")
-    print("  정지선 %d곳 (신호 있음 %d)" % (len(rows), n_sig))
+    print("  정지선 %d곳 (신호 있음 %d)  <- 주행은 신호 있는 %d곳만 쓴다" % (len(rows), n_sig, n_sig))
+    if n_sig == 0:
+        bad.append("신호 있는 정지선이 0곳이다 - 주행이 신호를 전혀 안 본다 (맵이 맞는지 확인)")
 except OSError:
     bad.append("정지선 파일을 못 읽었다")
 
@@ -119,5 +129,5 @@ printf '\n먼저 시나리오를 올릴 것:\n  %s/scripts/reload_scenario.sh <�
 
 if [ "$DRIVE" -eq 1 ] && [ "$CHECK" -eq 0 ]; then
     printf '\n--drive: 주행 시작\n'
-    exec $CMD
+    exec "$ROOT/bin/vtd" drive_ego_route "$ROUTE" "${SPEED:-8.3}"
 fi

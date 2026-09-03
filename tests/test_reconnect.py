@@ -208,12 +208,14 @@ if __name__ == "__main__":
 class TestDriveEgoRouteReconnect(unittest.TestCase):
     """제어 루프(drive_ego_route)가 주행 중 끊겨도 이어서 달리는지."""
 
-    def test_keeps_driving_across_an_outage(self):
-        with open(ROOT / "data" / "path_alt.csv") as f:      # 150 m 만 쓴다 (12 m/s -> 약 13초)
-            rows = list(csv.DictReader(f))[:150]
+    def _drive_with_outage(self, n_points, *, outage, drop_after, speed=12.0, timeout=150):
+        """path_alt 를 n_points 만큼 잘라 달리다 outage 초 동안 끊는다. (stdout, srv) 반환."""
+        with open(ROOT / "data" / "path_alt.csv") as f:
+            rows = list(csv.DictReader(f))[:n_points]
         route = [(float(r["x"]), float(r["y"]), float(r["traveled"])) for r in rows]
-        srv = fake_vtd.TaskServer(0, route=route, speed=12.0,
-                                  drop_after=4.0, drops=1, outage=1.2, continuous=True)
+        srv = fake_vtd.TaskServer(0, route=route, speed=speed,
+                                  drop_after=drop_after, drops=1, outage=outage,
+                                  continuous=True)
         srv.start()
         self.addCleanup(srv.stop)
 
@@ -224,23 +226,41 @@ class TestDriveEgoRouteReconnect(unittest.TestCase):
                 w.writeheader(); w.writerows(rows)
             env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONUNBUFFERED": "1",
                    "VTD_HOST": "127.0.0.1", "VTD_TASK_PORT": str(srv.port),
-                   "VTD_RECONNECT_DELAY": "0.2", "VTD_RECONNECT_ATTEMPTS": "60"}
+                   "VTD_RECONNECT_DELAY": "0.2", "VTD_RECONNECT_ATTEMPTS": "200"}
             p = subprocess.Popen([sys.executable, "-m", "vtd_tools", "drive_ego_route",
-                                  str(short), "12"],
+                                  str(short), str(speed)],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, env=env, cwd=d)
             try:
-                out, _ = p.communicate(timeout=90)
+                out, _ = p.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 p.kill(); out, _ = p.communicate()
+        return out, srv
 
-        self.assertEqual(srv.drops_done, 1, out[-2000:])
-        self.assertGreaterEqual(srv.connections, 2, "재접속하지 않았다\n" + out[-2000:])
-        self.assertIn("재연결 - 속도 추정 재시작", out, out[-2000:])
-        self.assertNotIn("이탈", out, "재연결 뒤 경로를 놓쳤다\n" + out[-2000:])
-        self.assertNotIn("데이터 수신 끊김", out, out[-2000:])
-
-        # 끊긴 뒤에도 주행 로그가 계속 나와야 한다
-        after = out.split("재연결 - 속도 추정 재시작", 1)[1]
+    def _assert_drove_on(self, out):
+        """재연결 뒤에도 주행 로그가 이어지는지."""
+        after = out.split("재연결 -", 1)[1]
         self.assertGreater(len([l for l in after.splitlines() if "횡오차" in l]), 3,
                            "재연결 뒤 주행이 이어지지 않았다\n" + after[:1000])
+
+    def test_keeps_driving_across_an_outage(self):
+        out, srv = self._drive_with_outage(150, outage=1.2, drop_after=4.0)
+        self.assertEqual(srv.drops_done, 1, out[-2000:])
+        self.assertGreaterEqual(srv.connections, 2, "재접속하지 않았다\n" + out[-2000:])
+        self.assertIn("재연결 -", out, out[-2000:])
+        self.assertNotIn("이탈", out, "재연결 뒤 경로를 놓쳤다\n" + out[-2000:])
+        self.assertNotIn("데이터 수신 끊김", out, out[-2000:])
+        self._assert_drove_on(out)
+
+    def test_keeps_driving_across_a_long_outage(self):
+        """단절이 길면 차가 인덱스 전진 창보다 멀리 나간다.
+
+        주행 루프는 한 프레임에 인덱스를 80점까지만 앞으로 민다. 재연결에서 인덱스를
+        다시 잡지 않으면, 끊긴 동안 (80점 + OFFTRACK 25 m) 넘게 나간 차는 창 안에서
+        제 위치를 못 찾아 허위 '경로 이탈' 로 끝난다.
+        12 m/s * 11초 = 132 m 로 그 한계를 넘긴다.
+        """
+        out, srv = self._drive_with_outage(350, outage=11.0, drop_after=5.0)
+        self.assertEqual(srv.drops_done, 1, out[-2000:])
+        self.assertNotIn("이탈", out, "긴 단절 뒤 경로를 놓쳤다\n" + out[-2000:])
+        self._assert_drove_on(out)
