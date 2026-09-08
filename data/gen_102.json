@@ -1,0 +1,139 @@
+{
+  "route": {
+    "seed": 102,
+    "route_id": "102_3",
+    "road_sequence": [
+      "2807-",
+      "2948+",
+      "2808-",
+      "2960+",
+      "2809+",
+      "2975+",
+      "2811+",
+      "3027+",
+      "2806+",
+      "3450+",
+      "2756+",
+      "2789+",
+      "2533+"
+    ],
+    "total_length_m": 1076.11,
+    "reproduced_length_m": 1067.91,
+    "junctions": 6,
+    "waypoints": [
+      {
+        "step": 0,
+        "node_id": "N2879",
+        "road_id": "2807",
+        "lane_id": 1,
+        "s": 21.35,
+        "x": 1407.123,
+        "y": 503.698,
+        "heading": 1.6344
+      },
+      {
+        "step": 1,
+        "node_id": "N2889",
+        "road_id": "2808",
+        "lane_id": 1,
+        "s": 29.55,
+        "x": 1350.048,
+        "y": 544.065,
+        "heading": -3.0968
+      },
+      {
+        "step": 2,
+        "node_id": "N2894",
+        "road_id": "2809",
+        "lane_id": -2,
+        "s": 6.64,
+        "x": 1306.465,
+        "y": 559.918,
+        "heading": 1.6168
+      },
+      {
+        "step": 3,
+        "node_id": "N2912",
+        "road_id": "2811",
+        "lane_id": -1,
+        "s": 59.48,
+        "x": 1380.012,
+        "y": 584.572,
+        "heading": 0.046
+      },
+      {
+        "step": 4,
+        "node_id": "N2856",
+        "road_id": "2806",
+        "lane_id": -4,
+        "s": 50.75,
+        "x": 1458.571,
+        "y": 501.817,
+        "heading": -1.529
+      },
+      {
+        "step": 5,
+        "node_id": "N2699",
+        "road_id": "2756",
+        "lane_id": -5,
+        "s": 93.02,
+        "x": 1466.691,
+        "y": 313.32,
+        "heading": -1.5218
+      },
+      {
+        "step": 6,
+        "node_id": "N2288",
+        "road_id": "2533",
+        "lane_id": -3,
+        "s": 338.6,
+        "x": 1538.82,
+        "y": -157.664,
+        "heading": -1.4443
+      }
+    ]
+  },
+  "selection_log": [
+    "step 0 (시작 road): 후보 122개 중 index=(seed 102) mod 122 = 102 -> 2807-",
+    "step 1: road=2807- 후보 ['2948+']  index=(seed 102 + step 1 + bt 0) mod 1 = 0 -> 2948+",
+    "step 2: road=2948+ 후보 ['2808-']  index=(seed 102 + step 2 + bt 0) mod 1 = 0 -> 2808-",
+    "step 3: road=2808- 후보 ['2960+']  index=(seed 102 + step 3 + bt 0) mod 1 = 0 -> 2960+",
+    "step 4: road=2960+ 후보 ['2809+']  index=(seed 102 + step 4 + bt 0) mod 1 = 0 -> 2809+",
+    "step 5: road=2809+ 후보 ['2969+', '2972+', '2975+']  index=(seed 102 + step 5 + bt 0) mod 3 = 2 -> 2975+",
+    "step 6: road=2975+ 후보 ['2811+']  index=(seed 102 + step 6 + bt 0) mod 1 = 0 -> 2811+",
+    "step 7: road=2811+ 후보 ['3027+']  index=(seed 102 + step 7 + bt 0) mod 1 = 0 -> 3027+",
+    "step 8: road=3027+ 후보 ['2806+']  index=(seed 102 + step 8 + bt 0) mod 1 = 0 -> 2806+",
+    "step 9: road=2806+ 후보 ['2939+', '3450+']  index=(seed 102 + step 9 + bt 0) mod 2 = 1 -> 3450+",
+    "step 10: road=3450+ 후보 ['2756+']  index=(seed 102 + step 10 + bt 0) mod 1 = 0 -> 2756+",
+    "step 11: road=2756+ 후보 ['2777+', '2789+']  index=(seed 102 + step 11 + bt 0) mod 2 = 1 -> 2789+",
+    "step 12: road=2789+ 후보 ['2533+']  index=(seed 102 + step 12 + bt 0) mod 1 = 0 -> 2533+",
+    "step 13: 누적 1076 m 가 [800, 1400] 에 들었다 (교차로 6회) - 종료"
+  ],
+  "checks": [
+    {
+      "item": "모든 node_id / road_id 가 맵에 있는가",
+      "ok": true,
+      "note": "노드 7개 전부 확인"
+    },
+    {
+      "item": "x, y 가 노드 테이블 값과 문자 그대로 같은가",
+      "ok": true,
+      "note": "계산값 혼입 없음"
+    },
+    {
+      "item": "road_sequence 의 인접 쌍이 전부 인접 리스트에 있는가",
+      "ok": true,
+      "note": "12 개 쌍 전부 확인"
+    },
+    {
+      "item": "총 길이가 [min_m, max_m] 안인가",
+      "ok": true,
+      "note": "워크 1076 m / 재현 1068 m (범위 800~1400)"
+    },
+    {
+      "item": "waypoint 가 재현 경로에서 5 m 안인가",
+      "ok": true,
+      "note": "최대 이탈 3.33 m"
+    }
+  ]
+}

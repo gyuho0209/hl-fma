@@ -1,0 +1,97 @@
+{
+  "route": {
+    "seed": 107,
+    "route_id": "107_8",
+    "road_sequence": [
+      "2813-",
+      "3096+",
+      "2814+",
+      "3102+",
+      "2815+",
+      "3057+",
+      "2817+"
+    ],
+    "total_length_m": 824.12,
+    "reproduced_length_m": 817.32,
+    "junctions": 3,
+    "waypoints": [
+      {
+        "step": 0,
+        "node_id": "N2936",
+        "road_id": "2813",
+        "lane_id": 1,
+        "s": 51.93,
+        "x": 801.48,
+        "y": 488.397,
+        "heading": 2.093
+      },
+      {
+        "step": 1,
+        "node_id": "N2948",
+        "road_id": "2814",
+        "lane_id": -2,
+        "s": 96.5,
+        "x": 877.149,
+        "y": 608.25,
+        "heading": 0.4815
+      },
+      {
+        "step": 2,
+        "node_id": "N2961",
+        "road_id": "2815",
+        "lane_id": -2,
+        "s": 134.49,
+        "x": 1114.903,
+        "y": 736.033,
+        "heading": 0.5374
+      },
+      {
+        "step": 3,
+        "node_id": "N2990",
+        "road_id": "2817",
+        "lane_id": -2,
+        "s": 171.78,
+        "x": 1417.004,
+        "y": 922.176,
+        "heading": 0.544
+      }
+    ]
+  },
+  "selection_log": [
+    "step 0 (시작 road): 후보 122개 중 index=(seed 107) mod 122 = 107 -> 2813-",
+    "step 1: road=2813- 후보 ['3096+']  index=(seed 107 + step 1 + bt 0) mod 1 = 0 -> 3096+",
+    "step 2: road=3096+ 후보 ['2814+']  index=(seed 107 + step 2 + bt 0) mod 1 = 0 -> 2814+",
+    "step 3: road=2814+ 후보 ['3102+']  index=(seed 107 + step 3 + bt 0) mod 1 = 0 -> 3102+",
+    "step 4: road=3102+ 후보 ['2815+']  index=(seed 107 + step 4 + bt 0) mod 1 = 0 -> 2815+",
+    "step 5: road=2815+ 후보 ['3054+', '3057+', '3060+']  index=(seed 107 + step 5 + bt 0) mod 3 = 1 -> 3057+",
+    "step 6: road=3057+ 후보 ['2817+']  index=(seed 107 + step 6 + bt 0) mod 1 = 0 -> 2817+",
+    "step 7: 누적 824 m 가 [800, 1400] 에 들었다 (교차로 3회) - 종료"
+  ],
+  "checks": [
+    {
+      "item": "모든 node_id / road_id 가 맵에 있는가",
+      "ok": true,
+      "note": "노드 4개 전부 확인"
+    },
+    {
+      "item": "x, y 가 노드 테이블 값과 문자 그대로 같은가",
+      "ok": true,
+      "note": "계산값 혼입 없음"
+    },
+    {
+      "item": "road_sequence 의 인접 쌍이 전부 인접 리스트에 있는가",
+      "ok": true,
+      "note": "6 개 쌍 전부 확인"
+    },
+    {
+      "item": "총 길이가 [min_m, max_m] 안인가",
+      "ok": true,
+      "note": "워크 824 m / 재현 817 m (범위 800~1400)"
+    },
+    {
+      "item": "waypoint 가 재현 경로에서 5 m 안인가",
+      "ok": true,
+      "note": "최대 이탈 2.91 m"
+    }
+  ]
+}

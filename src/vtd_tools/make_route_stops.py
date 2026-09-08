@@ -13,7 +13,11 @@ OUT   = paths.out(sys.argv[2] if len(sys.argv) > 2 else "route_stops.csv")
 MAXLAT_STOP = 3.0     # 정지선은 차선 안에 그려지므로 좁게
 MAXLAT_SIG  = 15.0    # 신호등은 갓길/머리 위에 있으므로 넓게
 CLUSTER = 8.0         # 같은 교차로로 묶을 거리
-SIG_TOL = 3.0         # 경로상 거리가 이 안이면 그 정지선의 신호로 본다
+# 경로상 거리가 이 안이면 그 정지선의 신호로 본다.
+# 3.0 은 좁아서 신호를 놓쳤다 (2026-09-07 실측: 915.33m 정지선이 신호 929.22m 와
+# 13.9m 떨어져 무신호 처리 -> 적색 통과). 두 코스 42곳 실측상 진짜 연관은 최대
+# 22.19m, 첫 오연결은 34m 부터라 그 사이인 25 로 잡는다.
+SIG_TOL = 25.0
 
 route = [(float(r["x"]), float(r["y"]), float(r["traveled"])) for r in csv.DictReader(open(ROUTE))]
 

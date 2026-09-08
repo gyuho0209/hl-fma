@@ -15,7 +15,7 @@ VTD 가 **같은 PC** 에 있으면 아무것도 안 해도 된다. 도구들이
 **다른 PC** 일 때만 명령 앞에 한 마디 붙인다.
 
 ```bash
-VTD_HOST=192.168.50.10 ./bin/vtd drive_ego_route route_seq_test.csv 8.3
+VTD_HOST=192.168.50.11 ./bin/vtd drive_ego_route route_seq_test.csv 8.3
 ```
 
 ---
@@ -186,7 +186,7 @@ scripts/run_course.sh <받은waypoint.csv> 8.3
 `probe_pkt` 는 **다른 PC 의 VTD 에 붙일 때** 쓴다. 스펙이 같은지 확인한다.
 
 ```bash
-VTD_HOST=192.168.50.10 ./bin/vtd probe_pkt
+VTD_HOST=192.168.50.11 ./bin/vtd probe_pkt
 ```
 
 > `probe_pkt` 는 제어를 보내므로 차가 조금 움직인다. 주행 전에 쓰거나 쓴 뒤 리로드할 것.
@@ -200,7 +200,7 @@ VTD_HOST=192.168.50.10 ./bin/vtd probe_pkt
 
 ```bash
 # 한 번만
-VTD_HOST=192.168.50.10 ./bin/vtd drive_ego_route route_seq_test.csv 8.3
+VTD_HOST=192.168.50.11 ./bin/vtd drive_ego_route route_seq_test.csv 8.3
 
 # 계속 쓸 거면
 cp config.toml.example config.toml

@@ -5,7 +5,7 @@
 스펙이 같은지 확인하는 용도다.
 
     vtd probe_pkt                       # 12초 측정
-    VTD_HOST=192.168.50.10 vtd probe_pkt   # 다른 서버에 대고
+    VTD_HOST=192.168.50.11 vtd probe_pkt   # 다른 서버에 대고
 
 어떻게 재나
   Ego 를 살살 굴려 좌표가 변하게 한 뒤, 후보 간격마다 앞 8바이트를 float 2개로 읽어

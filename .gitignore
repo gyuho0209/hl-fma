@@ -9,3 +9,16 @@ config.toml
 
 # 실행 중 생기는 것들
 *.log.tmp
+
+# 9910 패킷 원본 — 주행 1회에 4~19 MB. 크고, 같은 주행을 다시 돌리면 재생성된다.
+# 실측 요약은 docs/system_report.md 에 숫자로 남아 있다.
+*.bin
+
+# 주행 로그 보관함: 사람이 읽는 .log 와 제어값 .ctrl.csv 만 남긴다
+survey/logs/0909/*
+!survey/logs/0909/*.log
+!survey/logs/0909/*.ctrl.csv
+!survey/logs/0909/README.md
+
+# 타임스탬프 백업 파일
+*.bak_*

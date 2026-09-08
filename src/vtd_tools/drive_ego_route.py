@@ -6,6 +6,7 @@ Pure Pursuit(순수 추종) 조향 + P제어 속도.
   vtd drive_ego_route path03.csv            # 기본 속도 12 m/s
   vtd drive_ego_route path03.csv 8          # 목표 속도 8 m/s
   vtd drive_ego_route path03.csv 12 --loop  # 끝나면 처음부터 반복
+  vtd drive_ego_route path03.csv 12 --camera # 전방 카메라로 노면색을 보고 제한속도 적용
 
 VTD 00_HL_VTD 참가자 인터페이스(TCP 9910)를 쓴다.
   서버 -> 클라 : 1109 B, 선두 24B = ego float x, y, z, h, p, r (관성좌표, h는 rad)
@@ -41,7 +42,16 @@ def _pick(suffix, fallback, what):
 
 STOPS_CSV = _pick(".stops.csv", "route_stops.csv", "정지선")
 CURV_CSV  = _pick(".curv.csv",  "route_curvature.csv", "도로 곡률")
+TURN_CSV  = _base + ".turn.csv"      # 없으면 지시등을 끈다 (있으면만 쓴다)
 NO_CURV   = "--no-road-curv" in sys.argv   # 예전(경로 폴리라인) 곡률로 되돌리기
+# --camera : 전방 카메라(IG 창) 화면의 노면 색으로 제한속도를 정한다.
+# 적색 포장(어린이보호구역) -> 30 km/h 미만, 회색 아스팔트 -> 50 km/h.
+# 보호구역은 xodr 에 없고 눈에만 보이므로 카메라로만 알 수 있다. 자세한 건 road_cam.py.
+USE_CAM   = "--camera" in sys.argv
+CAM_WINDOW = None
+for _i, _a in enumerate(sys.argv):
+    if _a == "--cam-window" and _i + 1 < len(sys.argv):
+        CAM_WINDOW = sys.argv[_i + 1]
 # --log <파일> : 받은 9910 패킷을 통째로 남긴다 (사전테스트 자료 수집용).
 # 화면 로그는 1초에 한 줄, 가까운 3개만 찍으므로 원본이 남지 않는다. 원본을 그대로
 # 두면 지금 안 읽는 필드까지 나중에 다시 볼 수 있다. 읽기: vtd probe_obj <파일> --csv
@@ -51,6 +61,11 @@ for _i, _a in enumerate(sys.argv):
         LOG_PATH = sys.argv[_i + 1]
 # 이어붙이기다. 중간에 끊고 다시 띄워도 앞의 자료가 안 날아간다.
 LOG_FILE = open(LOG_PATH, "ab") if LOG_PATH else None
+# 보낸 제어값은 9910 패킷에 되돌아오지 않는다 (offset 1084~1108 전수 확인, 2026-09-07).
+# 지시등이 실제로 켜졌는지 확인할 수단이 없으므로 보낸 쪽에서 따로 남긴다.
+CTRL_LOG = open(LOG_PATH + ".ctrl.csv", "w", newline="") if LOG_PATH else None
+if CTRL_LOG:
+    CTRL_LOG.write("station,steer,accel,signal\n")
 
 WHEELBASE   = 2.95     # m, 아이오닉6
 LD_MIN      = 6.0      # m, 최소 전방주시거리
@@ -98,7 +113,9 @@ OBJ_FIELDS = struct.Struct("<Iffffffff")   # id, x,y,z, heading, speed, length,w
 
 # 패킷에는 종류를 알려주는 필드가 없다 (스펙에도 없고, 36B 가 위 9개로 꽉 찬다).
 # 대신 치수로 가른다. 2026-09-02 실측값:
-#     보행자(성인/어린이 동일) 0.60 x 0.70 x 1.80
+#     보행자                   0.55~0.60 x 0.63~0.70 x 1.63~1.80
+#       종류·외형에 따라 다르다. 0.60/0.70/1.80 은 2026-09-02 실측,
+#       0.550/0.630/1.625 는 female_adult/Hannah3 실측 (2026-09-08).
 #     자전거                   1.90 x 0.65 x 1.10
 #     차량                     4.39 x 1.81 x 1.35
 #     라바콘(공사물)           0.30 x 0.30 x 0.32
@@ -261,6 +278,21 @@ stops = [] if IGNORE_TL else load_stops(STOPS_CSV)
 curv  = [] if NO_CURV else load_curv(CURV_CSV)
 
 
+def load_turns(p):
+    """방향지시등 구간. (점등station, 소등station, 신호값) 목록."""
+    try:
+        rows = list(csv.DictReader(open(p)))
+    except OSError:
+        print("경고: %s 없음 -> 방향지시등 항상 소등" % _os.path.basename(p))
+        print("      만들려면: ./bin/vtd route_turns %s %s"
+              % (_os.path.basename(CSV_PATH), _os.path.basename(p)))
+        return []
+    return [(float(r["on_station"]), float(r["off_station"]), int(r["signal"]))
+            for r in rows]
+
+turns = load_turns(TURN_CSV)
+
+
 def project_on_path(px, py, from_idx, span=70):
     """(px,py) 를 경로에 투영해 (경로상 거리, 횡거리) 를 준다. 못 찾으면 (None, None).
     현재 인덱스 앞쪽 span 구간만 본다 - 매 프레임 전 구간을 훑을 이유가 없다."""
@@ -310,6 +342,9 @@ def road_radius(station, ahead=0.0):
 print("경로 %d점 로드: 시작(%.1f, %.1f) -> 종점(%.1f, %.1f)"
       % (len(path), path[0][0], path[0][1], path[-1][0], path[-1][1]))
 print("정지선 %d곳 로드  (신호 처리 %s)" % (len(stops), "끔" if IGNORE_TL else "켬"))
+print("방향지시등 %d곳 로드 (좌 %d / 우 %d)"
+      % (len(turns), sum(1 for t in turns if t[2] == 1),
+         sum(1 for t in turns if t[2] == 2)))
 print("도로 곡률 %d점 로드  (%s)" % (len(curv), "경로 폴리라인 곡률 사용" if NO_CURV else "xodr 도로 곡률 참고"))
 if LOG_FILE:
     print("패킷 원본 기록: %s  (읽기: vtd probe_obj %s --csv)" % (LOG_PATH, LOG_PATH))
@@ -413,6 +448,16 @@ idx, v, prev, misses = _bi, (vplan[_bi] if _bi > 0 else 0.0), (state["x"], state
 commit_pass = None      # 황색에 통과하기로 결정한 정지선 (그 선을 지날 때까지 유지)
 stuck_since, stuck_last = None, 0.0     # 교착 감지
 t_start, last_log = time.time(), 0.0
+cam = None
+if USE_CAM:
+    from vtd_tools import road_cam
+    cam = road_cam.RoadCam(CAM_WINDOW or road_cam.WINDOW_PAT, verbose=True).start()
+    if cam.wait_ready():
+        print("카메라 준비됨 - 노면 %s (제한 %.1f m/s)" % (cam.zone, cam.limit_mps()))
+    else:
+        print("!! 카메라 첫 판정이 안 섰다 (%s)" % (cam.error or "화면이 아직 안 그려짐"))
+        print("!!   판정이 설 때까지는 원래 속도계획대로 달린다. 창 확인: vtd road_cam --list")
+
 print("주행 시작. Ctrl+C 로 중단.")
 
 try:
@@ -493,6 +538,18 @@ try:
         if lateral > LAT_WARN:
             f = max(0.35, 1.0 - (lateral - LAT_WARN) / LAT_LIMIT)
             v_t = max(V_MIN_CORNER, v_t * f)
+
+        # ---- 카메라: 노면 색으로 제한속도 ----
+        # 곡률 계획(vplan)은 '이 코너를 안 넘어지고 도는 속도'고, 이건 '법으로 허용된 속도'다.
+        # 둘 중 낮은 쪽을 따른다. 카메라가 죽거나 판정이 아직 없으면 None 이 와서
+        # 아무것도 안 깎는다 (fail-open: 카메라 고장으로 차가 서면 그게 더 손해다).
+        cam_note = ""
+        if cam is not None:
+            lim = cam.limit_mps()
+            if lim is not None:
+                if lim < v_t:
+                    v_t = lim
+                cam_note = cam.note()
 
         # ---- 신호 처리 ----
         station = path[idx][2]                 # 경로상 현재 위치 [m]
@@ -601,7 +658,17 @@ try:
             # 0.00 <-> 0.16 을 오가며 차가 조금씩 기어나갔다. CREEP(0.3) 로 올려 잡는다.
             accel = DEC_MAX                    # 정지 유지
 
-        st, ac = send(steer, accel)
+        # ---- 방향지시등 ----
+        # 미리 계산한 구간에 들어와 있으면 켠다. 겹치면 먼저 시작한 것을 쓴다.
+        signal = 0
+        for on_s, off_s, sg in turns:
+            if on_s <= station <= off_s:
+                signal = sg
+                break
+        st, ac = send(steer, accel, signal)
+        sig_txt = {0: "-", 1: "좌", 2: "우"}.get(signal, "?")
+        if CTRL_LOG:
+            CTRL_LOG.write("%.2f,%.4f,%.3f,%d\n" % (station, st, ac, signal))
 
         if t - last_log > 1.0:
             last_log = t
@@ -609,12 +676,12 @@ try:
             objs = state["objects"]
             near = ",".join("%s%.0fm" % (o["kind"], math.hypot(o["x"]-x, o["y"]-y))
                             for o in objs[:3]) or "-"
-            print("  %6.0fm | v %5.2f→%5.2f | R %6s | Ld %4.1f | 조향 %+.3f | 횡오차 %4.2f m | 신호 %s(id=%d)%s | 주변 %d: %s"
+            print("  %6.0fm | v %5.2f→%5.2f | R %6s | Ld %4.1f | 조향 %+.3f | 횡오차 %4.2f m | 지시등 %s | 신호 %s(id=%d)%s | 주변 %d: %s"
                   % (path[idx][2], v, v_t,
                      ("%.0f" % R_here) if R_here is not None else "-",
-                     Ld, st, lateral,
+                     Ld, st, lateral, sig_txt,
                      names.get(state["sig_state"], "?" ), state["sig_id"],
-                     tl_note + ped_note + lead_note,
+                     cam_note + tl_note + ped_note + lead_note,
                      len(objs), near))
         time.sleep(0.02)
 except net.ConnectionLost as e:
@@ -628,8 +695,13 @@ except KeyboardInterrupt:
         except OSError: break
         time.sleep(0.02)
 finally:
+    if cam is not None:
+        cam.stop()
     s.close()
     if LOG_FILE:
         LOG_FILE.close()
         print("패킷 원본 %.1f MB 기록: %s" % (_os.path.getsize(LOG_PATH) / 1e6, LOG_PATH))
+    if CTRL_LOG:
+        CTRL_LOG.close()
+        print("제어값 기록: %s.ctrl.csv" % LOG_PATH)
     print("종료 (총 %.0f초)" % (time.time()-t_start))

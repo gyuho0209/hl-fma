@@ -11,6 +11,7 @@ VTD(Virtual Test Drive) LivingLab 시나리오의 경로 생성·자동주행·�
 | `data/` | 경로·정지선·신호등 CSV (입출력 기본 위치) |
 | `scripts/` | VTD를 조작하는 셸 스크립트 (SCP 전송, 시점 변경, 상태 확인) |
 | `docs/vtd_usage.md` | VTD 운용법과 개발 기록 (신호 대응, 차선이탈 수정 등) |
+| `docs/gen_course.md` | 연습용 코스 생성기(`gen_course` / `map_block`) 사용법과 실패 코드 (당일 금지) |
 | `survey/` | xodr 조사 자료 (phase1 TSV), 캡처·로그 보관 |
 | `tests/` | VTD 없이 돌아가는 기본 점검 |
 | `bin/vtd` | pip 설치 없이 도구를 실행하는 런처 |
@@ -20,9 +21,9 @@ VTD(Virtual Test Drive) LivingLab 시나리오의 경로 생성·자동주행·�
 
 받은 waypoint CSV 하나로 주행 준비가 끝난다 (약 60초, 코스 길이와 무관).
 
-    scripts/run_course.sh <받은waypoint.csv> 8.3     # 경로+정지선+곡률 생성 후 점검
+    scripts/run_course.sh <받은waypoint.csv> 7.9     # 경로+정지선+곡률 생성 후 점검
     scripts/reload_scenario.sh <시나리오.xml>
-    ./bin/vtd drive_ego_route <이름>.route.csv 8.3   # 위 스크립트가 이 명령을 찍어준다
+    ./bin/vtd drive_ego_route <이름>.route.csv 7.9   # 위 스크립트가 이 명령을 찍어준다
 
 증상별 대응, 시간 예산, 폴백 플래그는 **`docs/field_card.md`** 에 있다. 인쇄해서 볼 것.
 터미널에서 직접 돌리는 명령 모음은 **`docs/runbook.md`** 에 있다.
@@ -47,12 +48,29 @@ VTD(Virtual Test Drive) LivingLab 시나리오의 경로 생성·자동주행·�
 
 셸 스크립트는 `scripts/` 에 있다.
 
+    scripts/start_pretest.sh                # 2대 구성 사전테스트: 랜 IP 설정 + 접속/경로 점검 + 주행
     scripts/reload_scenario.sh HL_FMA_VTD_LivingLab_EgoRoute.xml
     scripts/view_chase.sh "Ego" 28
     scripts/status.sh
 
 **어느 폴더에서 실행해도 된다.** 파일 이름만 주면 `data/` 안에서 찾고,
 `./foo.csv` 나 절대경로를 주면 그대로 쓴다. 출력도 이름만 주면 `data/` 에 쓴다.
+
+## 연습용 코스 만들기 — 대회 당일에는 쓰지 않는다
+
+당일 경로는 평가팀이 USB 로 준다. 그전까지 주행 코드를 시험할 코스는 고정 맵에서 뽑는다.
+VTD 는 안 켜져 있어도 된다.
+
+    ./bin/vtd gen_course --seed 100 --n 8            # data/gen_100.csv ~ gen_107.csv (+ .json)
+    scripts/run_course.sh data/gen_100.csv 7.9       # 그다음은 대회 때와 똑같다
+    ./bin/vtd map_block --start 30 --hops 12         # 프롬프트에 붙일 [고정 맵] 블록
+
+같은 seed 면 같은 파일이 나온다(난수를 안 쓴다). waypoint 좌표는 계산하지 않고 노드
+테이블에서 조회만 한다. 조건을 못 맞추거나 자체 검증에 걸리면 **CSV 를 안 만들고**
+왜 못 만들었는지와 무엇을 바꾸면 되는지를 JSON 으로 낸다. 실패 코드표와 자세한 설명은
+**`docs/gen_course.md`**.
+
+대회 코스는 좌회전이 0곳이라 그 구간을 한 번도 못 본다. `gen_100` 은 좌 4 / 우 3 이다.
 
 ## 설정 (IP / 포트 / 경로)
 

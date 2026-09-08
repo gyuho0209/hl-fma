@@ -2,8 +2,8 @@
 # 대회 현장 절차: 받은 waypoint CSV 하나로 주행 준비를 끝낸다.
 #
 #   scripts/run_course.sh course.csv            # 경로 생성 + 점검 (약 60초)
-#   scripts/run_course.sh course.csv 8.3        # 순항속도까지 정해 주행 명령을 찍어준다
-#   scripts/run_course.sh course.csv 8.3 --drive   # 점검 통과하면 바로 주행
+#   scripts/run_course.sh course.csv 7.9        # 순항속도까지 정해 주행 명령을 찍어준다
+#   scripts/run_course.sh course.csv 7.9 --drive   # 점검 통과하면 바로 주행
 #
 # 입력은 대회가 주는 waypoint CSV (seq,x,y).
 # 출력은 셋 다 입력과 같은 폴더에 만든다.
@@ -56,6 +56,10 @@ say "2/4  정지선 추출"
 say "3/4  도로 곡률 추출"
 "$VTD" route_curvature "$ROUTE" "$BASE.route.curv.csv" || die "곡률 추출 실패" \
     "대응: 이 파일 없이도 달릴 수는 있다. --no-road-curv 로 폴리라인 곡률 사용."
+
+say "3.5/4  방향지시등 구간 추출"
+"$VTD" route_turns "$ROUTE" "$BASE.route.turn.csv" || die "지시등 구간 추출 실패" \
+    "대응: 이 파일 없이도 달릴 수는 있다. 지시등이 항상 소등될 뿐이다 (규정상 회전마다 -3점)."
 
 say "4/4  점검"
 PYTHONPATH="$ROOT/src" python3 - "$SRC" "$ROUTE" "$BASE.route.stops.csv" "$BASE.route.curv.csv" <<'PY'
@@ -111,23 +115,27 @@ print("\n  이상 없음")
 PY
 CHECK=$?
 
+# 되돌아오는 구간(유턴·회차로) 경고. 경고만 하고 주행을 막지 않으므로 CHECK 에 안 넣는다.
+"$VTD" route_selfcross "$ROUTE" || true
+
 ELAPSED=$(( $(date +%s) - T0 ))
 printf '\n----------------------------------------\n'
 printf '준비 완료  (총 %d초)\n' "$ELAPSED"
 printf '  경로     %s\n' "$ROUTE"
 printf '  정지선   %s\n' "$BASE.route.stops.csv"
 printf '  곡률     %s\n' "$BASE.route.curv.csv"
+printf '  지시등   %s\n' "$BASE.route.turn.csv"
 
 if [ "$CHECK" -ne 0 ]; then
     printf '\n!! 점검에서 걸린 항목이 있다. 위를 보고 판단할 것.\n'
     printf '   그래도 달리려면 아래 명령을 직접 실행한다.\n'
 fi
 
-CMD="$ROOT/bin/vtd drive_ego_route $ROUTE ${SPEED:-8.3}"
+CMD="$ROOT/bin/vtd drive_ego_route $ROUTE ${SPEED:-7.9}"
 printf '\n주행:\n  %s\n' "$CMD"
 printf '\n먼저 시나리오를 올릴 것:\n  %s/scripts/reload_scenario.sh <시나리오.xml>\n' "$ROOT"
 
 if [ "$DRIVE" -eq 1 ] && [ "$CHECK" -eq 0 ]; then
     printf '\n--drive: 주행 시작\n'
-    exec "$ROOT/bin/vtd" drive_ego_route "$ROUTE" "${SPEED:-8.3}"
+    exec "$ROOT/bin/vtd" drive_ego_route "$ROUTE" "${SPEED:-7.9}"
 fi
