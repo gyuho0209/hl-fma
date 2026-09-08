@@ -142,7 +142,8 @@ moduleManager 가 Stop/LoadScenario/Init/Start 내내 참가자 소켓을 붙들
 
     python3 -m unittest discover -s tests -v
 
-VTD 없이 전부 돌아간다 (약 30초).
+VTD 없이 전부 돌아간다 (약 4분). 실제 소켓을 띄웠다 끊는 재연결 시험이 대부분을 쓴다.
+`config.toml` 의 `host` 가 무엇이든 결과가 같아야 한다 — 가짜 서버는 항상 루프백에 뜬다.
 
 - xodr 파싱 결과가 `data/` 의 CSV 와 바이트 단위로 같은지 (VTD가 없으면 건너뜀)
 - 설정 우선순위(환경변수 > toml > 기본값), 셸과 파이썬이 같은 값을 보는지

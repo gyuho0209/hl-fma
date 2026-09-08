@@ -19,9 +19,12 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import fake_vtd                                   # noqa: E402
-from vtd_tools import config, net                 # noqa: E402
+from vtd_tools import net                         # noqa: E402
 
-FAST = dict(retry_delay=0.05, attempts=100, connect_timeout=1.0,
+# 가짜 서버는 항상 루프백에 뜬다. host 를 안 주면 net.Client 가 config.HOST 로
+# 채우는데, 대회 준비 중에는 그게 VTD PC 주소(192.168.50.11)라 있지도 않은 곳으로
+# 붙으러 가서 connect_timeout 을 다 쓰고 깨진다. 여기서 못박는다.
+FAST = dict(host="127.0.0.1", retry_delay=0.05, attempts=100, connect_timeout=1.0,
             recv_timeout=0.3, log=False)
 
 
@@ -48,7 +51,18 @@ def pump(conn, seconds, sink=None):
 
 class TestConfig(unittest.TestCase):
     def test_default_host_is_loopback(self):
-        self.assertEqual(config.HOST, "127.0.0.1")
+        """config.toml 도 환경변수도 없을 때의 기본값이 루프백이어야 한다.
+
+        config.HOST 를 그냥 보면 안 된다. 그건 toml 까지 반영한 최종값이라,
+        이 PC 의 config.toml 이 VTD PC 를 가리키는 동안 늘 깨진다.
+        """
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
+               "VTD_CONFIG": str(Path(tempfile.gettempdir()) / "vtd_no_such_config.toml")}
+        env.pop("VTD_HOST", None)
+        r = subprocess.run([sys.executable, "-c",
+                            "from vtd_tools import config; print(config.HOST)"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.stdout.strip(), "127.0.0.1", r.stderr)
 
     def test_env_overrides_config(self):
         env = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
@@ -87,7 +101,7 @@ class TestClient(unittest.TestCase):
     def test_gives_up_when_nothing_listens(self):
         t0 = time.time()
         with self.assertRaises(net.ConnectionLost):
-            net.Client(free_port(), attempts=3, retry_delay=0.05,
+            net.Client(free_port(), host="127.0.0.1", attempts=3, retry_delay=0.05,
                        connect_timeout=0.5, log=False).connect()
         self.assertLess(time.time() - t0, 5.0)
 
