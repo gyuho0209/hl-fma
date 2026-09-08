@@ -10,8 +10,8 @@ VTD(Virtual Test Drive) LivingLab 시나리오의 경로 생성·자동주행·�
 | `src/vtd_tools/` | 파이썬 도구 (import 가능한 패키지) |
 | `data/` | 경로·정지선·신호등 CSV (입출력 기본 위치) |
 | `scripts/` | VTD를 조작하는 셸 스크립트 (SCP 전송, 시점 변경, 상태 확인) |
-| `docs/vtd_usage.md` | VTD 운용법과 개발 기록 (신호 대응, 차선이탈 수정 등) |
-| `docs/gen_course.md` | 연습용 코스 생성기(`gen_course` / `map_block`) 사용법과 실패 코드 (당일 금지) |
+| `race/` | **대회 당일에 손이 닿는 것 전부** — 바탕화면 바로가기·망 전환 스크립트·VTD PC 꾸러미 |
+| `docs/` | 문서. 어느 것을 언제 보는지는 아래 색인 |
 | `survey/` | xodr 조사 자료 (phase1 TSV), 캡처·로그 보관 |
 | `tests/` | VTD 없이 돌아가는 기본 점검 |
 | `bin/vtd` | pip 설치 없이 도구를 실행하는 런처 |
@@ -21,12 +21,31 @@ VTD(Virtual Test Drive) LivingLab 시나리오의 경로 생성·자동주행·�
 
 받은 waypoint CSV 하나로 주행 준비가 끝난다 (약 60초, 코스 길이와 무관).
 
+    scripts/check_link.sh                            # 랜선 연결 직후, 3초. 6번만 본다
     scripts/run_course.sh <받은waypoint.csv> 7.9     # 경로+정지선+곡률 생성 후 점검
-    scripts/reload_scenario.sh <시나리오.xml>
     ./bin/vtd drive_ego_route <이름>.route.csv 7.9   # 위 스크립트가 이 명령을 찍어준다
 
-증상별 대응, 시간 예산, 폴백 플래그는 **`docs/field_card.md`** 에 있다. 인쇄해서 볼 것.
-터미널에서 직접 돌리는 명령 모음은 **`docs/runbook.md`** 에 있다.
+**당일에는 `reload_scenario.sh` / `race_day.sh` / `view_*.sh` 를 쓰지 않는다.**
+시나리오 로드와 Ego 배치는 운영측 몫이고, 우리가 쓰는 포트는 9910 하나다.
+이 셋은 연습(1대 구성) 전용이다.
+
+랜선을 꽂고 바로 누르는 바탕화면 바로가기 ①~④ 는 `race/` 에 있다.
+아이콘이 사라졌으면 `race/launchers/install.sh`.
+
+## 문서 색인 — 어느 것을 언제 보나
+
+| 언제 | 문서 |
+|---|---|
+| **당일, 손으로 치는 것** | `docs/race_day_cheatsheet.md` (= 바탕화면 `대회용치트키.md`) |
+| 당일, 인쇄해서 옆에 두는 것 | `docs/race_day_card.md` (A4 1장) |
+| 증상이 떴을 때 근거·대응, 시간 예산, 폴백 플래그 | `docs/field_card.md` |
+| 연습에서 VTD 를 직접 켤 때 | `docs/local_test.md` |
+| 터미널에서 직접 돌리는 명령 모음 | `docs/runbook.md` |
+| 원리·실측 근거 | `docs/system_report.md` |
+| 아직 못 푼 위험 | `docs/open_risks.md` |
+| VTD 운용법과 개발 기록 | `docs/vtd_usage.md` |
+| 연습용 코스 생성기 (당일 금지) | `docs/gen_course.md` |
+| 바탕화면 바로가기·망 전환 | `race/README.md` |
 
 ## 실행
 

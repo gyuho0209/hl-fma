@@ -1,115 +1,301 @@
-# 대회/사전테스트 당일 치트시트
+# 대회용 치트키 — 복사·붙여넣기용
 
-그대로 복사-붙여넣기 하는 용도. 증상별 트러블슈팅은 `docs/field_card.md` 참고.
+**당일 이 문서 하나만 편다.** 바탕화면 `대회용치트키.md` 는 이 파일로 가는 바로가기다.
 
-대회 절차 5단계 중 **3번(경로 전달)** 은 이 문서의 1~2장, **4번(시뮬레이션 시작) + 5번(제어기 작동 시작)** 은 3장의 스크립트 하나로 끝난다.
+| 언제 볼 것 | 문서 |
+|---|---|
+| 당일, 손으로 치는 것 | **이 문서** (1부) |
+| 당일, 인쇄해서 옆에 두는 것 | `docs/race_day_card.md` (A4 1장) |
+| 증상이 떴을 때 근거·대응 | `docs/field_card.md` |
+| 연습에서 VTD 를 직접 켤 때 | `docs/local_test.md` (= 이 문서 2부의 상세판) |
+| 원리·실측 근거 | `docs/system_report.md` |
+| 아직 못 푼 위험 | `docs/open_risks.md` |
+
+바탕화면 바로가기 ①~④ 는 `race/launchers/` 에 원본이 있다. 아이콘이 사라졌으면
+`race/launchers/install.sh` 로 다시 깐다.
 
 ---
 
-## 0. 시계 돌기 전에 확인
+# 1부. 대회 당일 — VTD 는 운영측 PC 에서 돌고, 우리는 제어기 PC 만 만진다
 
-- **Scenario Editor 창이 열려 있으면 반드시 닫을 것.** 열려 있으면 시나리오 파일을 조용히 덮어쓴다.
-- VTD가 이미 떠 있어도 상관없다. 3장 스크립트가 알아서 정리하고 새로 켠다.
-- 접속 설정 확인 (VTD가 다른 PC면 IP부터 물어볼 것):
+15분은 **랜선 연결 시점부터** 시작한다. 준비는 아래 0)~4), 약 **62초**다
+(링크 점검 3초 + 경로 생성 59초).
+
+## 전제 (확정 사실)
+
+- **맵은 고정.** 사전 배포본과 같은 `HL_FMA_VTD_LivingLab` 이다.
+  → `stops` / `curv` 는 우리 맵에서 뽑아도 맞는다.
+- **경로와 오브젝트만 당일에 알 수 있다.**
+- **VTD PC 는 못 만진다.** 시나리오 로드·Ego 배치는 운영측 몫이다.
+  CSV 첫 점이 출발 지점이고 운영측이 거기에 Ego 를 놓는다.
+- 우리가 쓰는 포트는 **9910 하나**다 (안내문 포트표에 있음).
+- **1부는 2대 구성 전용이다.** 이 PC 한 대로 예행연습을 할 때는 2부를 본다
+  (1부의 주행 명령에는 `VTD_HOST` 가 없어서 로컬에서는 안 돈다).
+
+---
+
+## 0) 랜선 연결 직후 — 링크 점검 (약 3초)
 
 ```bash
 cd ~/vtd_ws_claude
-PYTHONPATH=src python3 -m vtd_tools.config
+scripts/check_link.sh
 ```
 
----
+**6번만 보면 된다. `6. TCP 192.168.50.11:9910 핸드셰이크` 가 [PASS] 면 주행 가능하다.**
 
-## 1. USB에서 경로 CSV 받기 — 사람이 직접 하는 유일한 단계
+- `-> 상대 PC 에서 VTD 기동 + 시나리오 Init/Start 가 끝나야 열린다` ← 6번 실패.
+  VTD 가 아직 준비 안 된 것이다. 기다린다.
+- `-> setup_vtd_net.sh 실행` ← 1·2·3·5번 실패. **우리 쪽 네트워크 설정**이다. 먼저 고친다.
+- `9912 수신부는 없다(정상)` ← 7번. 무시한다. 우리 코드는 9912 를 안 쓴다.
+- 4번 ping 실패도 그 자체로는 막지 않는다. ICMP 는 포트표에 없다.
 
-USB 마운트 위치 확인:
+이 스크립트는 읽기 전용이고 소켓을 남기지 않는다 (`nc -z` 라 열자마자 닫힌다).
+직후에 주행을 붙여도 재연결 없이 1회에 붙는 것을 실측 확인했다 (2026-09-08).
+
+## 1) 경로 CSV 받기
 
 ```bash
+cd ~/vtd_ws_claude
 ls /media/$USER/
+cp "/media/$USER/<USB이름>/<받은파일명>.csv" data/course.csv
+head -3 data/course.csv          # seq,x,y 인지
 ```
 
-받은 CSV를 **고정 이름 `course.csv`** 로 복사한다. `< >` 부분만 그날 값으로 바꾼다:
+## 2) 경로 생성 — 약 59초, VTD 안 켜져 있어도 된다
 
 ```bash
-cp "/media/$USER/<USB이름>/<받은파일명>.csv" ~/vtd_ws_claude/data/course.csv
-```
-
-복사됐는지 확인:
-
-```bash
-ls -la ~/vtd_ws_claude/data/course.csv
-head -3 ~/vtd_ws_claude/data/course.csv     # seq,x,y 형식인지
-```
-
-> 원본 파일명이 뭐가 되든 항상 `course.csv` 로 복사하는 이유: 뒤 단계가 전부 이 고정 이름을
-> 전제로 돌아가서, 파일명을 매번 타이핑할 일이 없어진다.
-
----
-
-## 2. 경로 생성 + 점검 (VTD 안 켜져 있어도 된다, 약 60초)
-
-```bash
-cd ~/vtd_ws_claude
 scripts/run_course.sh data/course.csv 7.9
 ```
 
-`data/course.route.csv`, `course.route.stops.csv`, `course.route.curv.csv` 세 개가 만들어진다.
+`이상 없음` 이면 3)으로. 걸린 항목이 있으면 아래를 본다.
 
-| 결과 | 대응 |
+| 출력 | 대응 |
 |---|---|
-| `이상 없음` | 3장으로 |
-| `seq N 이 생성 경로에서 X m 떨어져 있다` | 5~10 m면 그냥 진행. 20 m 넘으면 waypoint 옮겨 재생성 |
-| `곡률 매칭 실패가 X%` | 30~50%면 속도를 낮춤. 50% 넘으면 주행 때 `--no-road-curv` |
-| `seq N -> M 경로를 찾지 못했습니다` | 두 waypoint 사이에 도로 연결이 없다. `field_card.md`의 "경로 생성이 실패한다" 항목대로 해당 waypoint를 도로 쪽으로 몇 m 옮기거나 빼고 재생성 |
+| `seq N 이 생성 경로에서 X m 떨어져 있다` | 5~10 m 는 그냥 진행 (경유지는 대략적 위치다). 20 m 넘으면 그 waypoint 를 도로 쪽으로 옮겨 재생성 |
+| `곡률 매칭 실패가 X%` | 30~50% 면 속도를 낮춤. 50% 넘으면 주행 때 `--no-road-curv` |
+| `seq N -> M 경로를 찾지 못했습니다` | 두 waypoint 사이에 도로가 없다. 그 waypoint 를 옮기거나 뺀다 |
+| **`되돌아오는 구간 N곳`** | 유턴·회차로다. 그 구간에서 없는 물체에 설 수 있다. **막지는 않는다** — 주행 중 그 station 에서 `주변 N: 보행자Xm` 가 뜨는지만 본다 |
 
-**이 단계를 시뮬레이션 시작 전에 하는 이유**: 경로 생성이 실패하는 CSV가 실제로 있다.
-VTD를 켜고 나서 발견하면 15분 중 1~2분을 그냥 날린다.
 
----
-
-## 3. 시뮬레이션 시작 + 주행 — 스크립트 하나 (대회 절차 4번 + 5번)
+### 파일 3개가 다 생겼는지 본다 — 빼먹으면 조용히 엉뚱한 곳에서 선다
 
 ```bash
-cd ~/vtd_ws_claude
-scripts/race_day.sh
+ls -1 data/course.route.{stops,curv,turn}.csv
 ```
 
-순항속도를 바꾸려면 (기본 7.9 m/s, 실측 피크 29.6 km/h):
+세 줄이 다 나와야 진행한다. 하나라도 없으면 `drive_ego_route` 가 **path03 용 기본 파일로
+조용히 대체**한다. 경로상 거리로만 맞추므로 정지선이 통째로 어긋난다
+(주행 시작 로그에 `!!` 로 경고는 뜬다).
 
+`4/4 점검` 이 `stops` 와 `curv` 는 읽어보지만 **`turn` 은 안 본다.** 그래서 이 한 줄을 따로 친다.
+
+## 3) 접속 확인 — 두 가지를 따로 본다
+
+**우리 쪽에 이미 붙은 주행 프로그램이 있나** (이건 이 PC 의 소켓이라 `ss` 로 보인다):
 ```bash
-scripts/race_day.sh 10
+ss -tnp 2>/dev/null | grep ':9910' | grep -v moduleManager
 ```
+아무것도 안 나와야 한다. 나오면 주행 프로그램이 이미 붙어 있는 것이다.
+두 개가 붙으면 서로 밀어내며 재연결만 반복한다 (2026-09-08 실측, 로그 630 m 분실).
+`pgrep -af` 는 자기 명령줄을 잡으므로 쓰지 않는다.
 
-스크립트가 하는 일 (각 단계마다 진행 상황을 출력한다):
+**VTD 가 준비됐나** — 이건 위 명령으로 알 수 없다. 9910 은 VTD PC 에서 열리고
+`ss` 는 이 PC 소켓만 보기 때문에, VTD 가 정상이어도 아무것도 안 나온다.
+0)단계의 `check_link.sh` 6번으로 판단한다. 확신이 안 서면 한 번 더 돌린다 (3초).
 
-| 단계 | 내용 |
-|---|---|
-| 0/5 | 기존 VTD 프로세스가 있으면 완전히 정리 |
-| 1/5 | `vtdStart.sh` 를 백그라운드로 실행 (마지막 줄이 응답 대기라 종료를 기다리면 매달린다) |
-| 2/5 | TaskControl/VtGui 기동 + SCP 포트(48179) 응답을 2초 간격 폴링 (최대 90초). 확인되면 자동으로 뜬 ScenarioEditor 를 닫는다 |
-| 3/5 | `reload_scenario.sh HL_FMA_VTD_LivingLab_EgoRoute.xml` (Stop→Load→Init→Start) |
-| 4/5 | 9910 포트가 실제로 열릴 때까지 2초 간격 폴링 (최대 60초). 안 열리면 리로드 1회 자동 재시도, 그래도 안 되면 명확한 에러 내고 종료 |
-| 5/5 | `bin/vtd drive_ego_route data/course.route.csv <속도>` 실행 |
-
-> **"5/5 주행 시작" 이 출력된 뒤로는 컨트롤러 PC를 조작하지 말 것.**
-> 대회 규정상 제어기 작동 시작 후 조작하면 시험 즉시 종료 + 미완주 처리다.
-
----
-
-## 4. 주행 중/후
-
-차를 보고 싶으면 **주행 시작 전에** 별도 터미널에서:
-
-```bash
-scripts/view_chase.sh "Ego" 28
-```
-
-주행이 중간에 끊겼거나 Ctrl+C 했을 때 — **그냥 주행 명령만 다시 띄운다** (경로 중간부터 이어받는다):
+## 4) 주행
 
 ```bash
 ./bin/vtd drive_ego_route data/course.route.csv 7.9
 ```
 
-> 이때 `race_day.sh` 나 `reload_scenario.sh` 를 다시 돌리면 안 된다.
-> 리로드하면 Ego가 출발점으로 순간이동해서 15분 슬롯이 날아간다.
+`config.toml` 의 `host` 가 VTD PC IP(`192.168.50.11`)여야 한다. 확인만 할 때:
+```bash
+PYTHONPATH=src python3 -m vtd_tools.config
+```
 
-막혔을 때는 `docs/field_card.md` 의 "4. 막혔을 때 — 증상별 대응" 을 볼 것.
+### 주행이 `지금 위치가 경로에서 N m 떨어져 있습니다` 로 거부하면
+
+허용치는 25 m 다 (`drive_ego_route.py:86` `OFFTRACK`). 우회 옵션은 **없다.**
+먼저 화면의 **N 값**을 본다.
+
+- **N 이 25~40 m** — `data/course.csv` 의 `seq 1` 좌표를 나머지 waypoint 가 그리는
+  방향으로 도로 쪽 몇 m 안쪽으로 옮기고 2)단계를 다시 돌린다 (59초).
+  첫 점이 도로에 붙으면 생성 경로의 시작도 ego 쪽으로 당겨진다.
+- **N 이 수백 m** — 좌표 문제가 아니다. 경로 파일이 다른 코스이거나 운영측이 ego 를
+  다른 곳에 놓은 것이다. 고치지 말고 운영측에 확인한다.
+- **`seq 1` 을 지우면 안 된다.** 출발 지점이 통째로 바뀐다.
+
+참고로 이 검사는 경로 전체에서 가장 가까운 점까지의 거리를 잰다. ego 가 경로 중간에
+놓였다면 거부 대신 `경로 N m 지점에서 이어갑니다` 가 뜨고 그 지점부터 달린다
+(앞 구간 미주행 = 감점이지만 완주는 가능하다).
+보유 경로 4개 실측으로는 첫 waypoint 이탈이 최대 3.55 m 라 여유가 충분하다.
+
+---
+
+## 당일 이상 상황 판단표
+
+| 증상 | 확인할 것 | 행동 |
+|---|---|---|
+| `check_link.sh` 에 FAIL 이 섞여 나온다 | **6번(TCP 9910) 한 줄만** 본다 | PASS 면 그대로 1)단계로 진행 |
+| `seq N 이 생성 경로에서 X m 떨어져 있다` | N 이 1 인가만 본다 | 2 이후면 정상, 진행 |
+| 주행이 `지금 위치가 경로에서 N m 떨어져 있습니다` 로 거부 | N 값을 본다 | 25~40 이면 `seq 1` 을 도로 쪽으로 옮겨 2)단계 재실행(**`seq 1` 삭제 금지**). 수백이면 운영측 호출 |
+| 주행 중 `재연결 성공 (N회째)` 가 반복 | 아무것도 확인하지 않는다 | **아무것도 치지 않는다. 치면 실격.** 차가 완전히 멈춘 뒤 재평가 기회가 있을 때만, 재주행 전에 9910 점유를 확인한다 |
+| `ls /media/$USER/` 가 비어 있다 | USB 물리 연결 → `lsblk -f` 로 장치 인식 여부 | 인식되면 `udisksctl mount -b /dev/sdX1` 로 수동 마운트. 안 보이면 운영측에 재삽입 요청 |
+| 주행 시작 로그에 `!!` 로 시작하는 대체 경고 | `stops`/`curv` 파일 이름이 경로 이름과 맞는지 | **즉시 중단.** `run_course.sh` 재실행(59초). 그냥 달리면 정지선이 전부 어긋나 적색 무정차(중대 -6)가 구간마다 붙는다 |
+
+**6번이 PASS 인데도 FAIL 이 남는 단계** — 당일에 이래도 되는 것과 안 되는 것:
+
+- **4번 ping** — ICMP 는 안내문 포트표에 없다. FAIL 이어도 무시하고 진행한다.
+- **7번 UDP 9912** — 우리 코드에 수신부가 없다. 스크립트가 `9912 수신부는 없다(정상)` 이라고
+  직접 적어준다. 무시한다.
+- **1·2·3·5번** — 우리 PC 의 대회망 설정을 본다. 당일 FAIL 이면 **진짜 문제다.**
+  안내가 전부 `-> setup_vtd_net.sh 실행` 으로 나온다. 먼저 고친다.
+
+문구로 3초에 가른다. `상대 PC 에서 VTD 기동 + 시나리오 Init/Start 가 끝나야 열린다` 는
+6번에만 나오고, 이것만이 "VTD 준비 안 됨" 신호다.
+
+## 당일 쓰지 않는 명령 — 이유
+
+| 명령 | 왜 안 쓰나 |
+|---|---|
+| `set_ego_start` | 제어기 PC 의 로컬 XML 을 고치는데 VTD 는 VTD PC 의 XML 을 읽는다. **효과가 없고 "설정했다"는 착각만 만든다** |
+| `reload_scenario.sh` | SCP 48179 가 필요한데 안내문 포트표에 없다. 시나리오 로드는 운영측 몫이다 |
+| `scripts/status.sh` | RDB 48190 이 필요한데 포트표에 없다 |
+| `scripts/view_*.sh` | SCP 48179 가 필요하다. 게다가 카메라 이름이 겹쳐 되돌리려면 VTD 재기동이 필요하다 |
+| `scripts/race_day.sh` | 내부에서 VTD 기동과 `reload_scenario` 를 한다. 둘 다 VTD PC 몫이라 **당일 사용 금지** |
+| `drive_ego_route --camera` | 화면 캡처(x11grab)라 IG 창이 있는 VTD PC 에서만 된다. 없어도 신호등은 정상 동작한다 — 신호는 9910 패킷의 offset 1104/1108 에서 온다. 잃는 건 보호구역 감속뿐인데 순항 7.9 m/s(28.4 km/h)가 이미 30 km/h 아래다 |
+| `make_ego_scenario` | 시나리오를 우리가 안 만든다 |
+
+## 주행 시작 후 — 아무것도 치지 않는다
+
+`4)` 를 친 뒤로는 **키보드에서 손을 뗀다.**
+차가 끊겨도, 멈춰도, 안 움직여도 마찬가지다. **건드리면 실격이다 — 나를 포함해 전원.**
+미완주로 끝나는 게 실격보다 낫다.
+
+---
+---
+
+# 2부. 연습 전용 — VTD 를 직접 켠다 (당일 금지)
+
+## 1. lmgrd
+```bash
+sudo bash -c 'B="/msc/MSC.Software/MSC Licensing/Beryllium"; nohup "$B/lmgrd" \
+  -c "$B/license.dat" -l "/msc/MSC.Software/MSC Licensing/LOG/lmgrd.log" \
+  -local -2 -p -x lmremove >/dev/null 2>&1 &'
+
+ps -eo args --no-headers | grep -E 'lmgrd|MSC' | grep -v grep
+ss -ltn | grep 27500
+```
+
+## 2. VTD 기동
+```bash
+echo $DISPLAY
+cd ~/VIRES/VTD.2025.2/bin
+DISPLAY=:1 nohup ./vtdStart.sh > /tmp/vtdStart.log 2>&1 &
+
+grep -c 'success \[task running = true\]' /tmp/vtdStart.log     # 5 면 완료
+```
+
+## 3. ScenarioEditor 닫기
+```bash
+pgrep -af 'ScenarioEditor/scenarioEditor'
+pkill -f 'xterm.*-title ScenarioEditor'; pkill -f 'ScenarioEditor/scenarioEditor'
+```
+
+## 4. 시나리오 로드 → Init → Start
+```bash
+cd ~/vtd_ws_claude
+scripts/reload_scenario.sh HL_FMA_VTD_LivingLab_EgoRoute.xml
+```
+**시나리오 파일명을 반드시 적는다.** 생략하면 기본값이
+`HL_FMA_VTD_LivingLab_NewPlayer.xml` 이라 엉뚱한 시나리오가 올라간다
+(New Player 가 살아 있고 Ego 출발점도 다르다).
+`./bin/vtd reload_scenario` 는 없는 명령이다 — 셸 스크립트를 직접 부른다.
+
+## 5. 기동 확인
+```bash
+ss -ltn | grep -E '9910|48179|48190'
+scripts/status.sh
+```
+
+## 1~5 를 스크립트로 (lmgrd 제외)
+```bash
+NO_DRIVE=1 scripts/race_day.sh
+```
+
+## 6. 로컬 주행
+
+새 경로로 처음 달리기 전에는 Ego 출발점을 맞춘다 (연습 전용 — 1대 구성이라 효과가 있다):
+```bash
+./bin/vtd set_ego_start data/course.route.csv
+```
+**경로 CSV 하나만 준다. 두 번째 인자(시나리오)는 주지 말 것** — `paths.find()` 를 안 거쳐
+파일명만 적으면 그대로 실패한다. 생략하면 기본값이 EgoRoute.xml 로 맞는다.
+빼먹으면 `지금 위치가 경로에서 N m 떨어져 있습니다` 로 주행을 거부한다.
+(고친 뒤에는 4장 리로드를 다시 해야 반영된다.)
+
+```bash
+VTD_HOST=127.0.0.1 ./bin/vtd drive_ego_route data/course.route.csv 7.9
+```
+
+## 7. 로그 남기며 주행
+```bash
+./bin/vtd drive_ego_route data/course.route.csv 7.9 --log /tmp/run1.bin > /tmp/run1.log 2>&1
+```
+
+## 8. 분석
+```bash
+./bin/vtd analyze_tl /tmp/run1.bin
+./bin/vtd analyze_tl /tmp/run1.bin data/course.route.csv
+./bin/vtd analyze_tl /tmp/run1.bin --csv > /tmp/tl.csv
+sort -t, -k2 -g /tmp/run1.bin.ctrl.csv | tail -5
+```
+
+## 9. 종료
+```bash
+cd ~/VIRES/VTD.2025.2/bin && ./vtdStop.sh
+
+ss -ltn | grep -E '9910|48179|48190'
+ps -eo args --no-headers | grep 'VIRES/VTD' | grep -v grep
+
+pkill -9 -f 'vtdStart.sh'
+pkill -9 -f 'VIRES/VTD.2025.2/Runtime/Core/SimServer/simServer'
+pkill -9 -f 'VIRES/VTD.2025.2/Runtime/Core/VtGui/Vtgui'
+pkill -9 -f 'SimServer/startSlave.sh'
+pkill -9 -f 'ParamServer/paramServer'
+pkill -9 -f 'TaskControl/taskControl'
+pkill -9 -f 'Traffic/ghostdriver'
+pkill -9 -f 'ScenarioEditor/scenarioEditor'
+pkill -9 -f 'Runtime/Tools/ViTee/viTee'
+for t in ParamServer TaskControl Traffic hlvtdMediaMTX hlvtdLidarSender ScenarioEditor; do
+    pkill -9 -f "xterm.*-title $t"
+done
+```
+
+---
+
+# 리로드 판단 한 줄 (2부 연습용. 당일에는 해당 없음)
+
+| | 리로드 |
+|---|---|
+| 끊겼다 / 죽었다 | 하지 말 것 (이어받는다) |
+| 완주해서 종점에 서 있다 | 해야 함 |
+| 시나리오 XML 고쳤다 | 해야 함 |
+
+리로드 후에는 주행 프로그램을 반드시 다시 띄운다.
+
+---
+
+# 부록. 왜 이렇게 하나 (구 해설판에서 옮김)
+
+- **받은 CSV 를 항상 `course.csv` 로 복사하는 이유** — 뒤 단계가 전부 이 고정 이름을
+  전제로 돌아간다. 그날 받은 파일명을 매번 타이핑할 일이 없어진다.
+- **경로 생성을 접속 확인보다 먼저 하는 이유** — 경로 생성이 실패하는 CSV 가 실제로 있다.
+  VTD 가 준비되기를 기다렸다가 발견하면 15분 중 1~2분을 그냥 날린다.
+  이 단계는 VTD 가 안 켜져 있어도 돌아간다.
+- **복구 명령을 당일 문서에 적어두지 않는 이유** — 급할 때 눈에 보이면 친다.
+  기술적으로는 주행 프로그램을 다시 띄우면 경로 중간부터 이어받지만(2부 7장),
+  **당일에는 그 선택지가 없다.** 미완주가 실격보다 낫다.
+- **`Scenario Editor` 를 열어두면 안 되는 이유** — 시나리오 파일을 메모리에 들고 있다가
+  나중에 조용히 덮어쓴다. 연습(2부)에서만 해당된다.

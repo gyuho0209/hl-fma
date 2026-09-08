@@ -1,6 +1,11 @@
-# 현장 절차 카드 — 사전테스트 / 본대회
+# 현장 근거·대응 카드 — 증상이 떴을 때 편다
 
-**제한시간 15분.** 인쇄해서 옆에 두고 볼 것. 근거와 배경은 `docs/vtd_usage.md`, `proposal/` 에 있다.
+> ## ★ 당일 손으로 치는 절차는 이 문서가 아니다
+> 절차는 `docs/race_day_cheatsheet.md` (= 바탕화면 `대회용치트키.md`) 하나만 본다.
+> 인쇄용 A4 는 `docs/race_day_card.md`.
+> 이 문서는 **숫자의 근거(7.9 m/s, 시간 예산)와 증상별 대응**을 담는다.
+
+**제한시간 15분.** 근거와 배경은 `docs/system_report.md`, `docs/vtd_usage.md`, `proposal/` 에 있다.
 
 ---
 
@@ -53,15 +58,28 @@ scripts/run_course.sh <받은waypoint.csv> 7.9
 
 ---
 
-## 2. 시나리오 올리고 주행
+## 2. 주행
+
+### 대회 당일 (2대 구성) — 주행 명령 하나뿐이다
 
 ```bash
-scripts/reload_scenario.sh <시나리오.xml>     # 끝에 EXT 1 / INT 1 이 정상
-scripts/view_chase.sh "Ego" 28                # 보고 싶으면
 bin/vtd drive_ego_route <이름>.route.csv 7.9
 ```
 
-`run_course.sh` 가 마지막에 이 주행 명령을 그대로 찍어준다. 복사해서 쓰면 된다.
+`run_course.sh` 가 마지막에 이 명령을 그대로 찍어준다. 복사해서 쓰면 된다.
+
+> **`reload_scenario.sh` / `race_day.sh` / `view_*.sh` 는 당일에 쓰지 않는다.**
+> 시나리오 로드와 Ego 배치는 운영측 몫이고, 이 스크립트들이 쓰는 SCP 48179 는
+> 안내문 포트표에 없다. 당일 우리가 쓰는 포트는 9910 하나다.
+> 자세한 금지 목록은 `docs/race_day_cheatsheet.md` 의 "당일 쓰지 않는 명령" 표.
+
+### 연습 (1대 구성) — 시나리오를 우리가 올린다
+
+```bash
+scripts/reload_scenario.sh HL_FMA_VTD_LivingLab_EgoRoute.xml   # 끝에 EXT 1 / INT 1 이 정상
+scripts/view_chase.sh "Ego" 28                                 # 보고 싶으면
+VTD_HOST=127.0.0.1 ./bin/vtd drive_ego_route <이름>.route.csv 7.9
+```
 
 **리로드한 뒤에는 주행 프로그램을 반드시 다시 띄울 것.** 리로드는 9910 연결을 끊지 않지만
 Ego 가 시작점으로 순간이동해서, 돌던 프로그램은 `경로에서 N m 이탈 -> 정지` 로 끝난다.
