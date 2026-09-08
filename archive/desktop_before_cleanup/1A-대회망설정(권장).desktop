@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=① 대회망 설정 (권장)
+Comment=vtd-race 프로파일로 전환 — 재부팅하면 학교망 자동 복귀
+Exec=gnome-terminal -- /home/wego/Desktop/.vtd_launchers/1a-race-net-profile.sh
+Icon=network-wired
+Terminal=false
+Categories=Utility;
+StartupNotify=true

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=② 연결 점검
+Comment=8단계 PASS/FAIL 요약 — 읽기 전용, 아무것도 바꾸지 않는다
+Exec=gnome-terminal -- /home/wego/Desktop/.vtd_launchers/2-check-link.sh
+Icon=system-search
+Terminal=false
+Categories=Utility;
+StartupNotify=true
