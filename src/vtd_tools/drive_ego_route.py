@@ -161,6 +161,28 @@ LEAD_LOOK     = 60.0   # m
 LEAD_TIME_GAP = 1.6    # s, 유지할 차간 시간
 LEAD_MIN_GAP  = 6.0    # m, 정지 시 최소 차간 (중심 간 거리 기준. 앞뒤 반길이 합 약 4.6 m 포함)
 LEAD_BRAKE    = 2.5    # m/s^2
+# 앞차가 통로에서 빠졌을 때.
+# 빠짐은 두 가지다 - 정말 비켜 준 것과, 가려지거나 컷오프 밖으로 나간 것.
+# 지금까지는 둘을 구분하지 않아서, 빠진 다음 프레임에 accel +2.00 m/s^2 (ACC_MAX
+# 포화) 가 나가고 3초면 5.79 m/s 다. 5.82 m 앞에 차가 그대로 서 있으면 그대로 받는다.
+# (2026-09-10 계산: 현재 속도법을 복제해 확인)
+#
+# 구분은 시간이 아니라 'id 가 배열에 아직 있는가' 로 한다. 있으면 옆으로 비킨
+# 것이므로 바로 뗀다. 통째로 사라졌을 때만 잠깐 더 보고, 그 뒤에도 천천히 뗀다.
+#   근거: data/*.bin 과 survey/logs/0909/* 13개(56,373프레임, 20 Hz)에서 결번
+#   구간 18개를 재보니 전부 79.6~80.0 m 의 컷오프 경계 왕복이었고(중앙값 39.3s,
+#   최대 59.6s), 60 m 안쪽 결번은 0건, 단일 프레임 깜빡임도 0건이었다.
+#   그 18건은 전부 80 m 밖이라 자차를 세우지 못하므로 아래 분기에 들어올 수 없다.
+# LEAD_LOST_HOLD 는 그래서 분포에서 나온 값이 아니다. 이 패치에서 유일하게 측정
+# 근거가 없는 상수이고, 비용으로 정했다 - 막힘 1회당 0.5초(900초 예산의 0.06%).
+LEAD_LOST_HOLD = 0.5   # s, 배열에서 통째로 사라진 앞차를 이만큼 더 기다린다
+LEAD_GO_RAMP   = 1.5   # m/s^2, 재출발할 때 목표속도를 올리는 기울기
+LEAD_GO_FLOOR  = 0.6   # m/s, 램프 시작값
+                       #      CREEP(0.3) 이하로 시작하면 v_t <= CREEP 규칙이
+                       #      accel 을 DEC_MAX 로 덮어써서 영원히 못 뗀다
+# 앞차를 '영구히 안 비킬 것' 으로 확정하는 시간. 신호 대기와 구분해야 하므로
+# 교착 판정에서 sig_holds 를 같이 본다.
+LEAD_STATIC_HOLD = 8.0  # s
 
 # --- 통로 폭 ---
 # 고정 폭만 쓰면 넓은 물체를 놓친다. 예를 들어 LEAD_HALF_W=1.8 은 승용차(폭 1.8) 가
@@ -241,9 +263,12 @@ def load_curv(p):
     for r in rows:
         if not r["radius"]:
             continue
-        # lat 은 도로 기준선에서 경로까지의 거리다. 바깥 차선은 기준선에서 10 m 넘게
-        # 떨어질 수 있으므로 여기서 거르면 안 된다 (route_curvature.py 가 이미 12 m 로 제한).
-        if r["lat"] and abs(float(r["lat"])) > 12.0:
+        # lat 은 도로 기준선에서 경로까지의 거리다. laneOffset 이 큰 도로(road 429)는
+        # 정상 주행차로 한복판이 12 m 를 넘는다. route_curvature.py 의 MAXD 와 같은
+        # 값이어야 하고, 그보다 작으면 생성기가 살려 낸 행을 여기서 다시 버린다.
+        # (2026-09-10 실측: 재생성된 course.route.curv.csv 에서 |lat|>12.0 인 행이
+        #  133개, 전부 station 0~150 구간이다. 12.0 이면 그 133행이 그대로 버려진다.)
+        if r["lat"] and abs(float(r["lat"])) > 20.0:
             continue
         out.append((float(r["station"]), float(r["radius"])))
     out.sort()
@@ -471,6 +496,11 @@ if _bi > 0:
 idx, v, prev, misses = _bi, (vplan[_bi] if _bi > 0 else 0.0), (state["x"], state["y"], state["t"]), 0
 commit_pass = None      # 황색에 통과하기로 결정한 정지선 (그 선을 지날 때까지 유지)
 stuck_since, stuck_last = None, 0.0     # 교착 감지
+# 선행차 상태. '앞차가 안 보인다' 를 '비켜 줬다' 로 바로 번역하지 않기 위한 전부다.
+lead_seen = None        # 마지막으로 통로 안에서 본 앞차 {"id", "gap"}
+lead_lost_at = None     # 그 앞차가 배열에서 사라지기 시작한 시각
+go_since = None         # 재출발 램프 시작 시각
+blocked_static = False  # 앞차가 영구 정지로 확정됨 (횡방향 회피가 붙을 자리)
 t_start, last_log = time.time(), 0.0
 cam = None
 if USE_CAM:
@@ -636,7 +666,11 @@ try:
         #   차간이 원하는 만큼이면 -> 앞차 속도로 수렴 (추종)
         #   차간이 모자라면       -> 앞차보다 느리게 (벌린다)
         #   앞차가 서 있으면      -> 0 으로 수렴 (LEAD_MIN_GAP 뒤에 정지)
+        # 앞차가 움직이면 v_t 는 매 프레임 vplan 에서 새로 시작하므로 저절로 풀린다
+        # (계산: 앞차가 1.0 m/s 로 출발하면 0.26초 만에 자차가 움직인다). 그래서
+        # 여기서 상태를 드는 이유는 재출발이 아니라 '안 보임' 을 구분하기 위해서다.
         lead_note = ""
+        lead = None
         for o in state["objects"]:
             if o["kind"] != "차량":
                 continue
@@ -646,10 +680,49 @@ try:
             gap = s_o - station
             if not (0.0 < gap < LEAD_LOOK):
                 continue
-            want = LEAD_MIN_GAP + LEAD_TIME_GAP * v
-            v_t = min(v_t, math.sqrt(max(0.0, o["speed"]**2 + 2.0*LEAD_BRAKE*(gap - want))))
-            lead_note = " [앞차 %.0fm %.1fm/s]" % (gap, o["speed"])
+            lead = (o, gap)
             break
+
+        if lead is not None:
+            o_lead, gap = lead
+            want = LEAD_MIN_GAP + LEAD_TIME_GAP * v
+            v_t = min(v_t, math.sqrt(max(0.0, o_lead["speed"]**2 + 2.0*LEAD_BRAKE*(gap - want))))
+            lead_note = " [앞차 %.0fm %.1fm/s]" % (gap, o_lead["speed"])
+            lead_seen = {"id": o_lead["id"], "gap": gap}
+            lead_lost_at, go_since = None, None
+        elif lead_seen is not None and v < CREEP:
+            # 서 있는데 앞차가 통로에 없다. 두 경우를 갈라야 한다.
+            if any(o["id"] == lead_seen["id"] for o in state["objects"]):
+                # 배열에는 있다 = 옆으로 비켰거나 지나갔다. 기다릴 이유가 없다.
+                print("앞차 id=%d 가 통로에서 빠졌다 (%.1f m 앞) - 재출발"
+                      % (lead_seen["id"], lead_seen["gap"]))
+                lead_seen, lead_lost_at, go_since = None, None, t
+                blocked_static = False
+            else:
+                # 배열에서 통째로 사라졌다. 컷오프·가림과 구분이 안 된다.
+                if lead_lost_at is None:
+                    lead_lost_at = t
+                if t - lead_lost_at < LEAD_LOST_HOLD:
+                    v_t = 0.0
+                    lead_note = " [앞차 사라짐 %.1fs 확인]" % (t - lead_lost_at)
+                else:
+                    print("앞차 id=%d 가 %.1f초째 배열에 없다 (%.1f m 앞) - 재출발"
+                          % (lead_seen["id"], t - lead_lost_at, lead_seen["gap"]))
+                    lead_seen, lead_lost_at, go_since = None, None, t
+                    blocked_static = False
+        else:
+            # 달리는 중이었거나 애초에 잡은 앞차가 없다 - 예전처럼 아무것도 안 한다
+            lead_seen, lead_lost_at = None, None
+
+        # 재출발 램프. 확인이 끝난 뒤에도 목표속도를 한 번에 올리지 않는다.
+        # 확인이 틀렸을 때(가려졌던 것) 받는 속도를 줄이는 것이 목적이다.
+        if go_since is not None:
+            ramp = LEAD_GO_FLOOR + LEAD_GO_RAMP * (t - go_since)
+            if ramp >= v_t:
+                go_since = None                    # 계획 속도를 따라잡았다 - 램프 종료
+            else:
+                v_t = min(v_t, ramp)
+                lead_note = " [재출발 %.1f m/s]" % v_t
 
         # ---- 교착 감지 ----
         # 앞차나 보행자가 안 비키면 무한정지한다. 15분 제한에서 이건 미완주로 직결된다.
@@ -666,6 +739,16 @@ try:
             if stuck_since is None:
                 stuck_since = t
             held = t - stuck_since
+            # 앞차가 '영구히 안 비킬 차' 인지 확정한다. is_static() 은 '처음 본 뒤 한 번도
+            # 안 움직였다' 라서, 적색에 이미 서 있던 차를 처음 보면 참이 된다. 그래서
+            # 신호가 잡고 있는 동안(sig_holds)은 세지 않는다.
+            # 아직 제어에 안 쓴다 - 횡방향 회피가 붙을 자리를 만들고, 그 전까지는
+            # '이건 기다려도 안 풀린다' 를 사람에게 알리는 용도다.
+            if (not blocked_static and not sig_holds and held > LEAD_STATIC_HOLD
+                    and lead_seen is not None and is_static(lead_seen["id"]) is True):
+                blocked_static = True
+                print("!! 앞차 id=%d 는 처음 본 뒤 한 번도 안 움직였다 (%.0f초 정지)"
+                      " - 기다려서 풀릴 상황이 아니다" % (lead_seen["id"], held))
             if held > STUCK_WARN and not sig_holds and t - stuck_last > 3.0:
                 stuck_last = t
                 print("!! %.0f초째 막혀 있다 %s - 신호는 %s"
@@ -674,6 +757,8 @@ try:
                 print("!!   15분 제한이면 Ctrl+C 로 끊고 상황을 눈으로 확인할 것.")
         else:
             stuck_since = None
+            if v > CREEP:
+                blocked_static = False             # 다시 움직이기 시작했으면 해제
 
         accel = KP_SPEED * (v_t - v)
         if v_t < v:                            # 감속이 필요하면 더 단호하게

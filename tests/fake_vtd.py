@@ -136,11 +136,26 @@ class TaskServer(_Base):
     route 를 주면 그 경로를 speed[m/s] 로 달리는 ego 를 재생한다
     (경로 점 간격이 아니라 누적거리 기준이라 실제 속도가 나온다).
     안 주면 원 궤도를 돈다.
+
+    dynamic=True 면 각본 대신 **받은 accelTgt 로 ego 를 굴린다**. 종방향만 닫힌
+    루프가 된다 - 조향은 무시하고 경로 위를 그대로 따라간다. 앞차 앞에서 섰다가
+    다시 출발하는 것처럼 '제어 결과가 다음 관측을 바꾸는' 시험은 이게 있어야 된다.
+
+    objects 는 [callable(t) -> dict|None] 이다. dict 는 x, y, speed 와 선택적으로
+    id/heading/length/width/height 를 갖는다. None 을 주면 그 프레임에는 배열에서
+    빠진다 (컷오프·가림을 흉내낸다).
     """
 
-    def __init__(self, port=0, *, route=None, speed=12.0, **kw):
+    def __init__(self, port=0, *, route=None, speed=12.0, dynamic=False,
+                 objects=None, **kw):
         self.route = route              # [(x, y, traveled), ...]
         self.speed = speed
+        self.dynamic = dynamic
+        self.objects = list(objects or [])
+        self.ego_v = 0.0                # dynamic 모드의 ego 속도 [m/s]
+        self.ego_dist = 0.0             # dynamic 모드의 경로상 누적거리 [m]
+        self.trace = []                 # [(t, ego_dist, ego_v, accelTgt)]
+        self._last_step = None
         self.sig_id = 0
         self.sig_state = 3              # 녹색
         self._i = 0                     # 경로 탐색 캐시
@@ -163,12 +178,34 @@ class TaskServer(_Base):
         return bool(self.route) and self._i >= len(self.route) - 2
 
     def _packet(self, t):
-        if self.route:
+        if self.dynamic and self.route:
+            now = time.time()
+            dt = 0.0 if self._last_step is None else min(0.2, max(0.0, now - self._last_step))
+            self._last_step = now
+            a = self.last_ctrl[1] if self.last_ctrl else 0.0
+            self.ego_v = max(0.0, self.ego_v + a * dt)
+            self.ego_dist += self.ego_v * dt
+            x, y, h = self._on_route(self.ego_dist)
+            self.trace.append((t, self.ego_dist, self.ego_v, a))
+        elif self.route:
             x, y, h = self._on_route(self.speed * t)
         else:
             x, y, h = 50.0 * math.cos(t * 0.1), 50.0 * math.sin(t * 0.1), t * 0.1
         pkt = bytearray(PACKET)
         struct.pack_into("<6f", pkt, 0, x, y, 0.0, h, 0.0, 0.0)
+        slot = 0
+        for spec in self.objects:
+            o = spec(t) if callable(spec) else spec
+            if o is None or slot >= 30:
+                continue
+            struct.pack_into("<Iffffffff", pkt, 24 + slot * 36,
+                             int(o.get("id", slot + 2)),
+                             float(o["x"]), float(o["y"]), 0.0,
+                             float(o.get("heading", h)), float(o.get("speed", 0.0)),
+                             float(o.get("length", 4.394)),
+                             float(o.get("width", 1.808)),
+                             float(o.get("height", 1.352)))
+            slot += 1
         struct.pack_into("<I", pkt, 1104, self.sig_id)
         struct.pack_into("<B", pkt, 1108, self.sig_state)
         return bytes(pkt)
