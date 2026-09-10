@@ -67,6 +67,15 @@
   s           그 도로에서의 s [m]
   dir         +1 = s 증가 방향 주행, -1 = 감소 방향
   junction    1 이면 교차로 내부 -> 아래 차로 칸이 전부 빈칸
+  ambiguous   1 이면 **일반 도로와 교차로 연결도로가 이 점을 동시에 품었고**,
+              pick_road 가 "일반 도로가 이긴다"로 정했다는 뜻이다. 값은 채워져
+              있지만 판정 근거가 하나가 아니었다는 표시다. 조용히 정하면 읽는
+              쪽이 그걸 모른다. (course 에서는 0점. 당일 경로에서는 볼 것.)
+  junc_ahead  이 지점에서 경로를 따라 **다음 교차로 구간까지 남은 거리 [m]**.
+              차로 값이 멀쩡해도 그게 교차로 3 m 앞이면 "옆 차로가 있다"를
+              우회 여지로 읽으면 안 된다. 차로변경 한 번에 필요한 점등거리가
+              7.9 m/s 기준 23.7 m 이므로, 나갔다 복귀하려면 최소 47.4 m 다.
+              교차로 행 자신은 0.00, 앞에 교차로가 더 없으면 빈칸.
   n_lanes     같은 방향 주행(driving) 차로 수
   my_lane     내 차로. **우측 주행차로부터 1, 2, 3...**  (밀리지 않는 번호)
   xodr_lane   원본 lane id (-4, +5 ...). 진단용
@@ -149,7 +158,7 @@ CELL = 10.0    # 공간 해시 셀 크기 [m]
 MAXD = 20.0
 HDG_K = 3      # 진행 방향을 잡을 때 앞뒤로 볼 점 개수 (route_turns 와 같은 방식)
 
-FIELDS = ["station", "road_id", "s", "dir", "junction",
+FIELDS = ["station", "road_id", "s", "dir", "junction", "ambiguous", "junc_ahead",
           "n_lanes", "my_lane", "xodr_lane", "my_t", "lane_w",
           "left_t", "right_t",
           "left_lane", "left_dt", "left_mark", "left_color",
@@ -285,9 +294,14 @@ def pick_road(net, is_junction, cands, px, py):
       2) 교차로 연결도로가 품고 있으면 그것            -> 교차로로 표시하고 값은 비운다
       3) 아무도 안 품으면 예전대로 최근접 기준선       -> 마지막 보루
 
-    반환 (sample, how) 이고 how 는 "plain" / "junction" / "nearest".
+    반환 (sample, how, ambiguous).
+    how 는 "plain" / "junction" / "nearest".
+    ambiguous 는 **일반 도로와 교차로 연결도로가 동시에 이 점을 품어서** 위 1)이
+    2)를 이겨 정한 경우다. 그때는 "일반 도로가 이긴다"가 조용한 판단이 되므로
+    표에 드러내야 한다. course 에서는 0점이지만 당일 경로에서는 안 그럴 수 있다.
     """
     inside_junction = None
+    hit_plain = False
     for sm in cands:
         h = sm[4]
         # 종방향(u)을 먼저 본다. 이걸 빼면 교차로 한복판의 점이 진입도로의 '끝점'
@@ -306,12 +320,16 @@ def pick_road(net, is_junction, cands, px, py):
         if not any(a - 1e-6 <= t <= b + 1e-6 for a, b in lane_span(net, sm[2], sm[3])):
             continue
         if not is_junction.get(sm[2], False):
-            return sm, "plain"
+            if hit_plain is False:
+                hit_plain = sm          # 가장 가까운 일반 도로. 바로 안 돌려준다 -
+            continue                    # 교차로 연결도로도 품는지 끝까지 봐야 한다
         if inside_junction is None:
             inside_junction = sm
+    if hit_plain is not False:
+        return hit_plain, "plain", inside_junction is not None
     if inside_junction is not None:
-        return inside_junction, "junction"
-    return cands[0], "nearest"
+        return inside_junction, "junction", False
+    return cands[0], "nearest", False
 
 
 def blank(station, road_id="", s="", junction=""):
@@ -353,14 +371,15 @@ def main():
 
     rows = []
     n_miss = n_junc = n_nolane = 0
-    n_held = n_guess = 0          # 포함 판정으로 살린 점 / 아무도 안 품어 최근접으로 간 점
+    n_held = n_guess = n_amb = 0  # 포함 판정으로 살린 점 / 최근접으로 간 점 / 동점(ambiguous)
     for i, (px, py, station) in enumerate(route):
         cands = snap_candidates(samples, grid, px, py)
         if not cands:
             n_miss += 1
             rows.append(blank(station))
             continue
-        best, how = pick_road(net, is_junction, cands, px, py)
+        best, how, amb = pick_road(net, is_junction, cands, px, py)
+        n_amb += 1 if amb else 0
         if how == "nearest":
             n_guess += 1
         elif best is not cands[0]:
@@ -371,6 +390,7 @@ def main():
             n_junc += 1
             rows.append(blank(station, rid, "%.2f" % s, "1"))
             continue
+
 
         # 기준선에서 경로점까지의 부호 있는 횡거리 (route_curvature 와 같은 식)
         t = -(px - best[0]) * math.sin(h) + (py - best[1]) * math.cos(h)
@@ -405,6 +425,7 @@ def main():
             "s": "%.2f" % s,
             "dir": "%+d" % d,
             "junction": "0",
+            "ambiguous": "1" if amb else "0",
             "n_lanes": len(lanes),
             "my_lane": k + 1,
             "xodr_lane": "%+d" % my,
@@ -431,6 +452,18 @@ def main():
 
         rows.append(row)
 
+    # junc_ahead: 이 지점에서 경로를 따라 다음 교차로 구간까지 남은 거리 [m].
+    # 왜 필요한가 - 차로 값이 멀쩡히 채워져 있어도 그게 교차로 3 m 앞이면
+    # "옆 차로가 있다"를 우회 여지로 읽으면 안 된다. 표를 읽는 쪽이 매번
+    # 앞 행들을 훑어 세게 만들면 그 자체가 함정이 된다. 그래서 같이 적는다.
+    # 교차로 행 자신은 0.00 이고, 앞에 교차로가 더 없으면 빈칸이다.
+    nxt = None
+    for r in reversed(rows):
+        st = float(r["station"])
+        if r["junction"] == "1":
+            nxt = st
+        r["junc_ahead"] = "" if nxt is None else "%.2f" % (nxt - st)
+
     with open(out, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
@@ -442,6 +475,7 @@ def main():
           % (ok, n_junc, n_nolane, n_miss))
     print("  도로 선택: 최근접이 품음 %d / 최근접이 아닌 도로가 품음 %d / 아무도 안 품음 %d"
           % (len(rows) - n_miss - n_held - n_guess, n_held, n_guess))
+    print("  ambiguous(일반도로와 교차로 연결도로가 동시에 품음): %d점" % n_amb)
 
     good = [r for r in rows if r["n_lanes"] != ""]
     if good:

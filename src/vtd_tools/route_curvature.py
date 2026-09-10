@@ -12,11 +12,15 @@ import csv, math, sys
 from vtd_tools import paths
 from vtd_tools import xodr_signals as X
 
-ROUTE = paths.find(sys.argv[1] if len(sys.argv) > 1 else "path03_raw.csv")
-OUT   = paths.out(sys.argv[2] if len(sys.argv) > 2 else "route_curvature.csv")
 STEP  = 1.0        # 도로 기준선 샘플 간격 [m]
 CELL  = 10.0       # 공간 해시 셀 크기 [m]
-MAXD  = 12.0       # 경로점에서 이 거리 안의 기준선만 후보로 본다
+# 경로점에서 이 거리 안의 기준선만 후보로 본다.
+# 12.0 이었는데 그건 '도로까지의 거리'가 아니라 '도로 기준선까지의 거리'다.
+# laneOffset 과 차로 폭이 쌓이면 주행차로 한복판이 기준선에서 12 m 를 넘는다
+# (road 429 s=198.29 에서 lane +3 중심 t = +12.59). course 에서 135점(station
+# 11.99~146.60)이 그 이유로 빈칸이었다. route_lanes.py 와 같은 이유, 같은 값.
+MAXD  = 20.0
+CELLR = int(MAXD // CELL) + 1      # 탐색할 셀 반경. MAXD 를 바꾸면 같이 따라온다
 
 
 def ref_curvature(g, ds):
@@ -39,51 +43,63 @@ def ref_curvature(g, ds):
     return 0.0
 
 
-print("도로 기준선 샘플링 중...")
-roads, _ = X.load_roads()
-samples = []          # (x, y, curvature, road_id, s)
-for rid, geoms in roads.items():
-    for g in geoms:
-        n = max(1, int(g["length"] / STEP))
-        for i in range(n):
-            ds = i * g["length"] / n
-            try:
-                x, y, h = X.eval_geometry(g, ds)
-            except Exception:
-                continue
-            samples.append((x, y, ref_curvature(g, ds), rid, g["s"] + ds, h))
-print("  기준선 샘플 %d개" % len(samples))
+def main():
+    # argv 는 스크립트로 직접 실행할 때만 본다. 예전에는 이 두 줄과 아래 계산이
+    # 전부 모듈 레벨에 있어서, ref_curvature 하나 쓰려고 import 만 해도 남의 argv 를
+    # 집어 경로를 정하고 CSV 를 덮어썼다 (2026-09-10 실측: data/route_curvature.csv).
+    # xodr_signals.py 와 같은 가드다.
+    ROUTE = paths.find(sys.argv[1] if len(sys.argv) > 1 else "path03_raw.csv")
+    OUT   = paths.out(sys.argv[2] if len(sys.argv) > 2 else "route_curvature.csv")
 
-grid = {}
-for i, s in enumerate(samples):
-    grid.setdefault((int(s[0] // CELL), int(s[1] // CELL)), []).append(i)
+    print("도로 기준선 샘플링 중...")
+    roads, _ = X.load_roads()
+    samples = []          # (x, y, curvature, road_id, s)
+    for rid, geoms in roads.items():
+        for g in geoms:
+            n = max(1, int(g["length"] / STEP))
+            for i in range(n):
+                ds = i * g["length"] / n
+                try:
+                    x, y, h = X.eval_geometry(g, ds)
+                except Exception:
+                    continue
+                samples.append((x, y, ref_curvature(g, ds), rid, g["s"] + ds, h))
+    print("  기준선 샘플 %d개" % len(samples))
 
-route = [(float(r["x"]), float(r["y"]), float(r["traveled"])) for r in csv.DictReader(open(ROUTE))]
-rows, miss = [], 0
-for px, py, st in route:
-    cx, cy = int(px // CELL), int(py // CELL)
-    best, bd = None, MAXD * MAXD
-    for dx in (-2, -1, 0, 1, 2):
-        for dy in (-2, -1, 0, 1, 2):
-            for i in grid.get((cx + dx, cy + dy), ()):
-                s = samples[i]
-                d2 = (s[0] - px) ** 2 + (s[1] - py) ** 2
-                if d2 < bd:
-                    bd, best = d2, s
-    if best is None:
-        miss += 1
-        rows.append({"station": "%.2f" % st, "radius": "", "road_id": "", "lat": ""})
-        continue
-    # 기준선에서 경로점까지의 부호 있는 횡거리
-    t = -(px - best[0]) * math.sin(best[5]) + (py - best[1]) * math.cos(best[5])
-    k_ref = best[2]
-    denom = 1.0 - t * k_ref
-    k = k_ref / denom if abs(denom) > 1e-6 else k_ref
-    R = 1.0 / abs(k) if abs(k) > 1e-9 else 1e6
-    rows.append({"station": "%.2f" % st, "radius": "%.2f" % min(R, 1e6),
-                 "road_id": best[3], "lat": "%.2f" % t})
+    grid = {}
+    for i, s in enumerate(samples):
+        grid.setdefault((int(s[0] // CELL), int(s[1] // CELL)), []).append(i)
 
-with open(OUT, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=["station", "radius", "road_id", "lat"])
-    w.writeheader(); w.writerows(rows)
-print("경로 %d점 중 %d점 매칭 실패 -> %s" % (len(route), miss, OUT))
+    route = [(float(r["x"]), float(r["y"]), float(r["traveled"])) for r in csv.DictReader(open(ROUTE))]
+    rows, miss = [], 0
+    for px, py, st in route:
+        cx, cy = int(px // CELL), int(py // CELL)
+        best, bd = None, MAXD * MAXD
+        for dx in range(-CELLR, CELLR + 1):
+            for dy in range(-CELLR, CELLR + 1):
+                for i in grid.get((cx + dx, cy + dy), ()):
+                    s = samples[i]
+                    d2 = (s[0] - px) ** 2 + (s[1] - py) ** 2
+                    if d2 < bd:
+                        bd, best = d2, s
+        if best is None:
+            miss += 1
+            rows.append({"station": "%.2f" % st, "radius": "", "road_id": "", "lat": ""})
+            continue
+        # 기준선에서 경로점까지의 부호 있는 횡거리
+        t = -(px - best[0]) * math.sin(best[5]) + (py - best[1]) * math.cos(best[5])
+        k_ref = best[2]
+        denom = 1.0 - t * k_ref
+        k = k_ref / denom if abs(denom) > 1e-6 else k_ref
+        R = 1.0 / abs(k) if abs(k) > 1e-9 else 1e6
+        rows.append({"station": "%.2f" % st, "radius": "%.2f" % min(R, 1e6),
+                     "road_id": best[3], "lat": "%.2f" % t})
+
+    with open(OUT, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["station", "radius", "road_id", "lat"])
+        w.writeheader(); w.writerows(rows)
+    print("경로 %d점 중 %d점 매칭 실패 -> %s" % (len(route), miss, OUT))
+
+
+if __name__ == "__main__":
+    main()
