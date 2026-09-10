@@ -330,8 +330,11 @@ VTD_TASK_PORT=19910 ./bin/vtd drive_ego_route route_seq_test.csv 8.3
 VTD 가 **이 PC** 에서 돌고 있으면 `127.0.0.1` 에 열려 있는데, 명령은 대회망 IP
 로 나가서 아무 데도 닿지 않는다.
 
-그리고 `_scp.sh` 의 마지막 줄이 `... | grep -E "sendTestMessage|error|ERROR" || true`
-라서 **실패해도 출력 0줄 / 종료코드 0** 이다. 실측:
+그리고 예전 `_scp.sh` 의 마지막 줄이 `... | grep -E "sendTestMessage|error|ERROR" || true`
+라서 **실패해도 출력 0줄 / 종료코드 0** 이었다. 두 겹으로 삼켰다 — `|| true` 가
+종료코드를 덮었고, grep 패턴이 실제 실패 문구를 안 잡았다. 닿지 않는 호스트에서
+나오는 것은 `FATAL (PortTCPClient): "…select failed"` 와 `could not open client
+port` 인데 둘 다 error/ERROR 가 아니다. 실측:
 
 ```
 $ ./scripts/_scp.sh '<SimCtrl><Stop/></SimCtrl>'      # host 가 안 닿는 상태
@@ -339,7 +342,17 @@ $ ./scripts/_scp.sh '<SimCtrl><Stop/></SimCtrl>'      # host 가 안 닿는 상�
 ```
 
 `reload_scenario.sh` 는 이 종료코드를 안 보므로 `[1/4] Stop … [4/4] Start` 를
-그대로 다 찍는다. **성공한 것과 화면이 똑같다.** [확인됨, 2026-09-10 실측]
+그대로 다 찍었다. **성공한 것과 화면이 똑같았다.**
+
+**2026-09-11 에 고쳤다** (세션 A 가 두 번 더 걸린 뒤).
+
+- `_scp.sh` 가 **실패하면 0이 아닌 값으로 끝난다.** 판정 셋: `timeout`(124),
+  scpGenerator 종료코드, 출력의 `FATAL` / `could not open client port`.
+  실패하면 보낸 호스트와 명령을 같이 찍는다.
+- `reload_scenario.sh` 가 **단계마다 실패를 보고 거기서 멈춘다.**
+- 로드 뒤 **정말 그 시나리오가 올라갔는지 확인한다** (아래 3번).
+- 기본 시나리오를 `NewPlayer.xml` -> **`EgoRoute.xml`** 로 바꿨다
+  (`race_day.sh` 와 같은 것). 인자 없이 부르면 경고를 찍는다. [확인됨, 2026-09-10 실측]
 
 그래서 `LoadScenario` 가 도착하지 않고, VTD 는 **직전에 올라와 있던 시나리오를
 그대로 들고 있는다.** 데모 시나리오가 먼저 올라와 있었다면 그 지도가 보인다.
@@ -362,11 +375,24 @@ $ ./scripts/_scp.sh '<SimCtrl><Stop/></SimCtrl>'      # host 가 안 닿는 상�
 2. VTD 가 같은 PC 에서 돌면 `config.toml` 의 `host` 를 `127.0.0.1` 로 두거나
    `VTD_HOST=127.0.0.1` 을 앞에 붙인다. 환경변수가 `config.toml` 을 이긴다.
 
-3. 올린 뒤 **지도가 맞는지 도로 수로 확인한다.** 화면만 보고 넘기지 않는다.
+3. 올린 뒤 **정말 그게 올라갔는지 확인한다.** 화면만 보고 넘기지 않는다.
+   `reload_scenario.sh` 가 자동으로 하지만, 손으로 보려면 VTD 가 도는 PC 에서:
 
-4. `reload_scenario.sh` 의 기본 시나리오는 `HL_FMA_VTD_LivingLab_NewPlayer.xml`
-   이고, `race_day.sh` 가 쓰는 것은 `HL_FMA_VTD_LivingLab_EgoRoute.xml` 이다.
-   **다르다.** 당일에는 파일명을 반드시 인자로 준다.
+   ```bash
+   grep -a "scenario file is" /tmp/taskRec_TaskControl.txt | tail -1
+   grep -a -A5 "Player selections:" /tmp/taskRec_Traffic.txt | tail -6
+   ```
+
+   첫 줄이 **TaskControl 이 실제로 읽은 파일**이다. 요청한 것과 다르면 안 바뀐 것이다.
+   둘째가 플레이어 수다 (EgoRoute 는 Ego 1 EXT + 4 INT = 5).
+   지도까지 가르려면 도로 수를 본다 (우리 맵 651 / Germany_2018 데모 135).
+
+   **VTD 가 다른 PC 면 이 파일들이 여기 없다.** 그때는 확인이 안 되므로 VTD PC 에서
+   직접 봐야 한다. `reload_scenario.sh` 가 그렇게 안내하고 종료코드 0 으로 끝낸다.
+
+4. **당일에는 시나리오 파일명을 반드시 인자로 준다.** 기본값은 이제
+   `EgoRoute.xml` 로 `race_day.sh` 와 같지만, 인자 없이 부르면 경고가 찍힌다.
+   (2026-09-11 이전 기본값은 `NewPlayer.xml` 이라 조용히 다른 시나리오가 올라갔다.)
 
    ```bash
    scripts/reload_scenario.sh HL_FMA_VTD_LivingLab_EgoRoute.xml
