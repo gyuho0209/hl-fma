@@ -1,0 +1,6 @@
+station_start,station_end,mark,limit_ms,v_curve_min,v_curve_p5,bottleneck,note
+0.00,210.05,미상,,27.81,30.19,unknown,표시 뜻 미확인 - limit 없이 곡률만 유효
+210.05,489.41,50,13.89,3.26,5.84,curve,
+489.41,703.34,30,8.33,3.69,4.13,curve,
+703.34,1050.04,518?,,4.01,5.08,unknown,표시 뜻 미확인 - limit 없이 곡률만 유효
+1050.04,1152.09,50,13.89,26.14,28.84,limit,
