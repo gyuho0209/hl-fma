@@ -15,6 +15,7 @@
 """
 import csv
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -111,15 +112,19 @@ class DriveHarness:
     한 번에 30초씩 걸리는 시험이라 그 중복이 그대로 시간이 된다.
     """
 
-    def drive(self, spec, seconds, cruise=V_CRUISE):
+    def drive(self, spec, seconds, cruise=V_CRUISE, lanes=False, lateral=False):
         specs = spec if isinstance(spec, (list, tuple)) else [spec]
         with tempfile.TemporaryDirectory() as d:
             route = Path(d) / "straight.csv"
             straight_route(route)
+            if lanes:
+                straight_lanes(Path(d) / "straight.lanes.csv")
+                straight_avoid(Path(d) / "straight.avoid.csv")
             with open(route) as f:
                 rows = [(float(r["x"]), float(r["y"]), float(r["traveled"]))
                         for r in csv.DictReader(f)]
-            srv = fake_vtd.TaskServer(0, route=rows, dynamic=True, objects=specs)
+            srv = fake_vtd.TaskServer(0, route=rows, dynamic=True, lateral=lateral,
+                                      objects=specs)
             for sp in specs:
                 sp.srv = srv
             srv.start()
@@ -144,18 +149,68 @@ class DriveHarness:
 
     def v_at(self, srv, t):
         """t 초 시점의 ego 속도 (그 시각 이하의 마지막 표본)."""
+        # trace 항목 길이는 모드에 따라 다르다(lateral 이면 ego_y 가 붙는다). 인덱스로 본다.
         got = 0.0
-        for tt, _d, vv, _a in srv.trace:
-            if tt <= t:
-                got = vv
+        for r in srv.trace:
+            if r[0] <= t:
+                got = r[2]
         return got
 
     def stopped_gap(self, srv, spec):
-        return spec.station - max(d for _t, d, _v, _a in srv.trace)
+        return spec.station - max(r[1] for r in srv.trace)
 
     def assert_stopped(self, spec, out):
         self.assertIsNotNone(spec.trigger_t,
                              "자차가 앞차 앞에서 멈추지 않았다\n" + out[-1500:])
+
+AVOID_END = 255.0        # 합성 구간의 끝. 이 뒤는 교차로로 만들어 복귀가 필요하게 한다
+AVOID_RETURN_BY = 231.0  # end - 23.7 (route_avoid 와 같은 규칙)
+
+
+def straight_avoid(path, side="left", start=0.0, end=AVOID_END,
+                   return_by=AVOID_RETURN_BY, off_min=2.5, off_max=3.2):
+    """합성 경로용 회피 구간표. route_avoid 가 만드는 것과 같은 형식."""
+    cols = ["side", "start_station", "end_station", "return_by_station",
+            "off_min", "off_max", "n_lanes", "lane_w_min", "note"]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerow({"side": side, "start_station": "%.2f" % start,
+                    "end_station": "%.2f" % end,
+                    "return_by_station": ("%.2f" % return_by) if return_by is not None else "",
+                    "off_min": "%.2f" % off_min, "off_max": "%.2f" % off_max,
+                    "n_lanes": "2", "lane_w_min": "3.20", "note": "시험용"})
+
+
+def straight_lanes(path, length=300.0, step=1.0, left_dt=3.2, lane_w=3.2):
+    """직선 경로용 차로 표. 왼쪽만 broken 으로 열어 둔다 (오른쪽은 없음).
+
+    my_lane=1 < n_lanes=2 라 왼쪽 경계가 중앙선이 아니다 - side_ok 가 통과시킨다.
+    """
+    cols = ["station", "road_id", "s", "dir", "junction", "ambiguous", "junc_ahead",
+            "n_lanes", "my_lane", "xodr_lane", "my_t", "lane_w",
+            "left_t", "right_t", "left_lane", "left_dt", "left_mark", "left_color",
+            "right_lane", "right_dt", "right_mark", "right_color"]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        d = 0.0
+        while d <= length:
+            # 구간 끝 뒤는 교차로로 둔다 - sec_needs_return 이 이걸 보고 복귀를 정한다
+            junc = "1" if d > AVOID_END else "0"
+            # 교차로까지 남은 거리. 예전에는 전부 "0" 이었는데 이건 '교차로 바로 앞'
+            # 이라는 뜻이라, 복귀 마감을 junc_ahead 로 보는 지금은 매 프레임 복귀가 걸린다.
+            ja = "" if junc == "1" else "%.2f" % max(0.0, AVOID_END - d)
+            w.writerow({"station": "%.2f" % d, "road_id": "1", "s": "%.2f" % d,
+                        "dir": "1", "junction": junc, "ambiguous": "0", "junc_ahead": ja,
+                        "n_lanes": "2", "my_lane": "1", "xodr_lane": "-1",
+                        "my_t": "0.00", "lane_w": "%.2f" % lane_w,
+                        "left_t": "1.60", "right_t": "1.60",
+                        "left_lane": "2", "left_dt": "%.2f" % left_dt,
+                        "left_mark": "broken", "left_color": "standard",
+                        "right_lane": "", "right_dt": "", "right_mark": "", "right_color": ""})
+            d += step
+
 
 class LeadCase(DriveHarness, unittest.TestCase):
     """정지 차량 앞에서 서고 다시 출발하는지."""
@@ -227,6 +282,65 @@ class AvoidProbeCase(DriveHarness, unittest.TestCase):
                          "뒤차가 있는데 회피 가능 판정이 나왔다\n" + out[-2500:])
         self.assertIn("뒤 30m 에 차량", out,
                       "뒤차를 사유로 찍지 않았다\n" + out[-2500:])
+
+
+class AvoidOffsetCase(DriveHarness, unittest.TestCase):
+    """단계 B - 횡오프셋이 제어에 들어간다.
+
+    앞차 station 100, 순항 7.9. 판정은 앞차까지 29.7~75 m 에서 서고, 오프셋 3.2 m 를
+    쌓는 데 OFF_SLOPE=0.10 기준 32 m 를 달려야 한다. 통로 반폭이 약 2.15 m 라
+    21.5 m 만 달려도 통로에서 빠진다.
+    """
+
+    LEAD_FAR = 100.0
+
+    def test_offset_engages_and_passes_the_car(self):
+        spec = Lead(station=self.LEAD_FAR)
+        out, srv = self.drive(spec, 40, cruise=7.9, lanes=True, lateral=True)
+        self.assertIn("회피 시작", out, "오프셋이 안 들어갔다\n" + out[-2500:])
+        self.assertGreater(srv.ego_dist, self.LEAD_FAR + 30.0,
+                           "앞차를 못 지나갔다 (ego_dist %.1f)\n" % srv.ego_dist + out[-2500:])
+        # 실제로 옆으로 비켰는지. 끝값이 아니라 **최대 횡변위**를 본다 - 지나간 뒤에는
+        # 복귀해서 0 으로 돌아온다. 앞차는 y=0, 자차 반폭 0.943 + 상대 반폭 0.904.
+        max_y = max(abs(r[4]) for r in srv.trace if len(r) > 4)
+        self.assertGreater(max_y, 1.9, "옆으로 안 비켰다 (최대 횡변위 %.2f m)" % max_y)
+
+    def test_returns_after_passing(self):
+        spec = Lead(station=self.LEAD_FAR)
+        out, _srv = self.drive(spec, 40, cruise=7.9, lanes=True, lateral=True)
+        self.assertIn("회피 복귀", out, "복귀하지 않았다\n" + out[-2500:])
+        tail = out.split("회피 복귀", 1)[1]
+        self.assertNotIn("오프셋 +3", tail[-800:], "복귀 뒤에도 오프셋이 남아 있다")
+
+    def test_no_offset_with_a_rear_vehicle(self):
+        spec = Lead(station=self.LEAD_FAR)
+        rear = RearCar(back=30.0, speed=12.0)
+        out, _srv = self.drive([spec, rear], 40, cruise=7.9, lanes=True, lateral=True)
+        self.assertNotIn("회피 시작", out, "뒤차가 있는데 오프셋이 들어갔다\n" + out[-2500:])
+
+    def test_regression_no_objects_no_offset(self):
+        """(iv) 오프셋을 안 쓰는 동안 예전과 같아야 한다.
+
+        벽시계 폐루프라 두 주행이 비트 단위로 같아질 수 없어 '옛 코드와 동일'을
+        실행으로 증명하지는 못한다. 대신 오프셋 경로가 아예 안 밟히는지를 본다.
+        """
+        class NoObj:
+            srv = None
+
+            def __call__(self, t):
+                return None
+        out, srv = self.drive(NoObj(), 30, cruise=7.9, lanes=True)
+        # 기동 로그의 "횡오프셋 회피 사용 가능" 과 안 겹치게 태그·문장으로 본다
+        self.assertNotIn("[오프셋", out, "물체가 없는데 오프셋이 붙었다\n" + out[-2000:])
+        self.assertNotIn("회피 시작", out, "물체가 없는데 회피가 발동했다\n" + out[-2000:])
+        self.assertNotIn("지금이라면", out, "물체가 없는데 회피 판정이 났다\n" + out[-2000:])
+        errs = [float(m) for m in re.findall(r"횡오차 *([0-9.]+) m", out)]
+        self.assertTrue(errs, "주행 로그가 없다\n" + out[-2000:])
+        # 레일 모드에서는 가짜 서버가 자차를 경로 점 사이에 보간해 놓는데 컨트롤러의
+        # 횡오차는 가장 가까운 경로 '점' 까지의 거리다. 점 간격이 1.0 m 라 중간에서
+        # 0.5 m 가 기하학적 상한이다 - 추종 오차가 아니다. 그 위로 문턱을 둔다.
+        self.assertLess(max(errs), 0.55, "횡오차 최대 %.2f m" % max(errs))
+        self.assertGreater(srv.ego_dist, 100.0, "주행이 진행되지 않았다")
 
 
 if __name__ == "__main__":

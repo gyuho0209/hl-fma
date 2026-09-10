@@ -147,7 +147,7 @@ class TaskServer(_Base):
     """
 
     def __init__(self, port=0, *, route=None, speed=12.0, dynamic=False,
-                 objects=None, **kw):
+                 lateral=False, objects=None, **kw):
         # 실물 9910 은 20 Hz 로 온다. VTD 시뮬 자체는 25 Hz 인데(moduleManager 의
         # frm/t 가 정확히 25.000) 플러그인이 5프레임당 4개꼴로 내보낸다.
         # 여기 기본값이 50 이면 시험이 실물보다 2.5배 빠른 주기로 돈다.
@@ -155,6 +155,10 @@ class TaskServer(_Base):
         self.route = route              # [(x, y, traveled), ...]
         self.speed = speed
         self.dynamic = dynamic
+        # lateral=True 면 받은 steeringTgt 로 자전거 모델을 굴린다. 조향을 무시하면
+        # 횡오프셋 지령이 나가도 차가 안 움직여서 횡방향 시험이 성립하지 않는다.
+        self.lateral = lateral
+        self.ego_x = self.ego_y = self.ego_h = 0.0
         self.objects = list(objects or [])
         self.ego_v = 0.0                # dynamic 모드의 ego 속도 [m/s]
         self.ego_dist = 0.0             # dynamic 모드의 경로상 누적거리 [m]
@@ -189,8 +193,16 @@ class TaskServer(_Base):
             a = self.last_ctrl[1] if self.last_ctrl else 0.0
             self.ego_v = max(0.0, self.ego_v + a * dt)
             self.ego_dist += self.ego_v * dt
-            x, y, h = self._on_route(self.ego_dist)
-            self.trace.append((t, self.ego_dist, self.ego_v, a))
+            if self.lateral:
+                # 자전거 모델. 축거는 아이오닉6 의 2.95 m.
+                st = self.last_ctrl[0] if self.last_ctrl else 0.0
+                self.ego_h += (self.ego_v / 2.95) * math.tan(st) * dt
+                self.ego_x += self.ego_v * math.cos(self.ego_h) * dt
+                self.ego_y += self.ego_v * math.sin(self.ego_h) * dt
+                x, y, h = self.ego_x, self.ego_y, self.ego_h
+            else:
+                x, y, h = self._on_route(self.ego_dist)
+            self.trace.append((t, self.ego_dist, self.ego_v, a, self.ego_y))
         elif self.route:
             x, y, h = self._on_route(self.speed * t)
         else:
