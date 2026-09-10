@@ -43,6 +43,17 @@
      그게 곧 오판의 재료가 되기 때문이다. "회전 직전 급차선변경 7곳"이 전부 이 착시였다.
      (이 맵은 도로 651개 중 499개가 교차로 내부다. 적은 예외가 아니다.)
 
+     **어느 도로에 붙일지는 기준선까지의 거리로 정하지 않는다** (2026-09-10 수정).
+     거리로 고르면 두 가지가 동시에 깨진다.
+       - 넓은 도로는 제 기준선이 멀다. laneOffset 과 차로 폭이 쌓이면 주행차로
+         한복판이 기준선에서 12 m 넘게 떨어진다. 예전 상한 MAXD=12.0 이 course 의
+         135점(약 68 m, 전부 road 429)을 "snap 실패"로 날렸다. 그 구간은 3차로다.
+       - 교차로 진입부에서는 옆 연결도로의 기준선이 더 가깝다. 그래서 일반 도로
+         위에 있는 90점이 "교차로 내부"로 찍혔다.
+     그래서 pick_road 가 **경로점을 실제로 주행차로 안에 품고 있는 도로**를 고른다.
+     품는 도로가 여럿이면 교차로가 아닌 쪽이 이긴다. 아무도 안 품으면 그때만
+     예전처럼 최근접 기준선으로 간다.
+
 좌/우는 전부 '차량 진행 기준'이다 — 도로 t 부호가 아니다
   도로 기준선의 t 는 진행 방향이 반대면 좌우가 뒤집힌다. 표를 읽는 쪽이 매번 부호를
   따지게 만들면 그 자체가 함정이 된다. 그래서 이 표의 left/right 는 항상 운전석 기준이다.
@@ -98,8 +109,25 @@
     station 1052~1143 -> 4차로 92점 전부 (road 418)
     station  952~ 975 -> 2차로 23점 전부 (road 465)
     station       514 -> 1차로        (road 346)
-  snap 실패 135점은 route_curvature 의 실패 점수와 **정확히 같다.** 같은 샘플 그리드와
-  같은 MAXD 를 쓰므로 새로 생긴 결함이 아니라 기존 도구와 같은 한계다.
+  (2026-09-10 의 도로 선택 수정 뒤에도 이 세 곳은 그대로다.)
+
+재검증 (2026-09-10, 도로 선택 수정)
+  기준선을 STEP 0.2 m 로 다시 깔고(샘플 164,786개) 수선의 발을 |u| <= 0.25 m 로
+  좁혀 잡은 것을 **정답**으로 삼아 표 전체를 대조했다.
+    정답: 일반 도로 856점 / 교차로만 303점 / 어느 주행차로에도 없는 점 0
+    고치기 전  일치  939점 (81.0%)   비어야 할 이유가 없는데 빈 행 220
+    고친 뒤    일치 1149점 (99.1%)   같은 행 10
+  **교차로인데 값이 채워진 행은 두 판 모두 0개다.** 남은 10점은 전부 교차로 경계의
+  한 점짜리이고, 값을 채우는 쪽이 아니라 비우는 쪽으로 틀린다. 안전한 방향이다.
+  (경계에서 값을 채우게 허용을 풀면 그 10점은 살지만 교차로 안에 값이 채워진 행이
+   25개 생긴다. 그래서 풀지 않았다.)
+
+  예전에 값이 채워져 있던 636행 중 632행은 핵심 컬럼이 **한 글자도 안 바뀌었다.**
+  바뀐 4행은 교차로 경계라 값이 비워진 것이다 (station 431.43 / 482.33 / 668.92 /
+  915.48). 즉 이 수정은 기존 값을 흔들지 않고 빠져 있던 것만 채운다.
+
+  route_curvature 는 아직 MAXD=12.0 이다. 그건 주행 컨트롤러가 먹는 값이라
+  같이 안 고쳤다. 두 도구의 실패 점수가 더는 같지 않다.
 """
 import csv
 import math
@@ -112,7 +140,13 @@ from vtd_tools.xodr_graph import Net
 
 STEP = 1.0     # 도로 기준선 샘플 간격 [m]   (route_curvature 와 같은 값)
 CELL = 10.0    # 공간 해시 셀 크기 [m]
-MAXD = 12.0    # 경로점에서 이 거리 안의 기준선만 후보로 본다
+# 경로점에서 이 거리 안의 기준선만 후보로 본다.
+# 12.0 이었는데 그 값이 course 의 135점(약 68 m)을 통째로 날렸다. 기준선까지의 거리는
+# '도로까지의 거리'가 아니다 - laneOffset 과 차로 폭이 쌓이면 주행차로 한복판이
+# 기준선에서 12 m 넘게 떨어진다 (road 429 s=198.29 에서 lane +3 중심 t = +12.59).
+# course 의 최댓값이 12.64 m 라 여유를 두고 20.0 으로 올렸다. 멀리 있는 도로를
+# 잘못 무는 것은 아래 pick_road 의 '실제로 품고 있는가' 판정이 막는다.
+MAXD = 20.0
 HDG_K = 3      # 진행 방향을 잡을 때 앞뒤로 볼 점 개수 (route_turns 와 같은 방식)
 
 FIELDS = ["station", "road_id", "s", "dir", "junction",
@@ -204,17 +238,80 @@ def build_grid(roads):
     return samples, grid
 
 
-def snap(samples, grid, px, py):
+def snap_candidates(samples, grid, px, py):
+    """MAXD 안에 있는 도로마다 기준선이 가장 가까운 샘플 하나씩. 가까운 순으로.
+
+    예전에는 최근접 샘플 하나만 돌려줬다. 그게 교차로 진입부에서 옆 연결도로를
+    집어 그 지점을 '교차로 내부'로 만들었다 (course 에서 90점). 후보를 다 넘기고
+    고르는 일은 pick_road 가 한다.
+    """
     cx, cy = int(px // CELL), int(py // CELL)
-    best, bd = None, MAXD * MAXD
-    for dx in (-2, -1, 0, 1, 2):
-        for dy in (-2, -1, 0, 1, 2):
+    r = int(MAXD // CELL) + 1          # MAXD 를 바꿔도 탐색 창이 따라오게 (예전엔 ±2 고정)
+    best = {}
+    for dx in range(-r, r + 1):
+        for dy in range(-r, r + 1):
             for i in grid.get((cx + dx, cy + dy), ()):
                 sm = samples[i]
                 d2 = (sm[0] - px) ** 2 + (sm[1] - py) ** 2
-                if d2 < bd:
-                    bd, best = d2, sm
-    return best
+                if d2 > MAXD * MAXD:
+                    continue
+                cur = best.get(sm[2])
+                if cur is None or d2 < cur[0]:
+                    best[sm[2]] = (d2, sm)
+    return [v[1] for v in sorted(best.values(), key=lambda z: z[0])]
+
+
+def lane_span(net, rid, s):
+    """그 지점에서 driving 차로가 덮는 t 구간 목록. 도로면의 '실제 폭'이다."""
+    s0, lanes = net.section_at(rid, s)
+    ds = s - s0
+    out = []
+    for lid, info in lanes.items():
+        if int(lid) == 0 or info["type"] != "driving":
+            continue
+        c = net.lane_center_t(rid, lid, s)
+        w = net.lane_width(info, ds)
+        out.append((min(c - w / 2.0, c + w / 2.0), max(c - w / 2.0, c + w / 2.0)))
+    return out
+
+
+def pick_road(net, is_junction, cands, px, py):
+    """후보 중 경로점을 '실제로 주행차로 안에 품고 있는' 도로를 고른다.
+
+    기준선까지의 거리로 고르면 안 된다. 넓은 도로는 자기 기준선이 멀고, 교차로
+    연결도로는 남의 차로 위를 지나가면서 기준선만 가깝다. 그래서 순위를 이렇게 둔다.
+
+      1) 교차로가 아닌 도로가 품고 있으면 그것        -> 차로 번호가 의미를 갖는다
+      2) 교차로 연결도로가 품고 있으면 그것            -> 교차로로 표시하고 값은 비운다
+      3) 아무도 안 품으면 예전대로 최근접 기준선       -> 마지막 보루
+
+    반환 (sample, how) 이고 how 는 "plain" / "junction" / "nearest".
+    """
+    inside_junction = None
+    for sm in cands:
+        h = sm[4]
+        # 종방향(u)을 먼저 본다. 이걸 빼면 교차로 한복판의 점이 진입도로의 '끝점'
+        # 샘플로 t 를 계산해 그 도로 안에 있는 것처럼 나온다 (실측: 교차로 297 -> 59).
+        # 샘플 간격이 STEP 이므로 수선의 발이면 |u| 는 반 칸 안쪽이다. 기하 레코드가
+        # 짧아 한 점만 찍히는 경우까지 덮으려고 1.5 칸을 준다.
+        u = (px - sm[0]) * math.cos(h) + (py - sm[1]) * math.sin(h)
+        if abs(u) > 1.5 * STEP:
+            continue
+        # 수선의 발이 그 도로의 s 범위 밖이면 그 도로 위가 아니다. 이걸 빼면 교차로
+        # 입구의 점이 진입도로의 마지막 샘플에 붙어 값이 채워진다 (실측 25점).
+        s_proj = sm[3] + u
+        if s_proj < -1e-6 or s_proj > net.length.get(sm[2], 0.0) + 1e-6:
+            continue
+        t = -(px - sm[0]) * math.sin(h) + (py - sm[1]) * math.cos(h)
+        if not any(a - 1e-6 <= t <= b + 1e-6 for a, b in lane_span(net, sm[2], sm[3])):
+            continue
+        if not is_junction.get(sm[2], False):
+            return sm, "plain"
+        if inside_junction is None:
+            inside_junction = sm
+    if inside_junction is not None:
+        return inside_junction, "junction"
+    return cands[0], "nearest"
 
 
 def blank(station, road_id="", s="", junction=""):
@@ -256,12 +353,18 @@ def main():
 
     rows = []
     n_miss = n_junc = n_nolane = 0
+    n_held = n_guess = 0          # 포함 판정으로 살린 점 / 아무도 안 품어 최근접으로 간 점
     for i, (px, py, station) in enumerate(route):
-        best = snap(samples, grid, px, py)
-        if best is None:
+        cands = snap_candidates(samples, grid, px, py)
+        if not cands:
             n_miss += 1
             rows.append(blank(station))
             continue
+        best, how = pick_road(net, is_junction, cands, px, py)
+        if how == "nearest":
+            n_guess += 1
+        elif best is not cands[0]:
+            n_held += 1           # 최근접이 아닌 도로를 골랐다 = 예전이면 틀렸을 점
         _, _, rid, s, h = best
 
         if is_junction.get(rid, False):
@@ -337,6 +440,8 @@ def main():
     print("경로 %d점 -> %s" % (len(route), out))
     print("  차로 확정 %d점 / 교차로 내부 %d점(빈칸) / 주행차로 없음 %d점 / snap 실패 %d점"
           % (ok, n_junc, n_nolane, n_miss))
+    print("  도로 선택: 최근접이 품음 %d / 최근접이 아닌 도로가 품음 %d / 아무도 안 품음 %d"
+          % (len(rows) - n_miss - n_held - n_guess, n_held, n_guess))
 
     good = [r for r in rows if r["n_lanes"] != ""]
     if good:
