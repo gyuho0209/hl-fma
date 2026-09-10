@@ -81,7 +81,12 @@ scripts/status.sh
 
 ---
 
-## 자주 막히는 곳 셋
+## 자주 막히는 곳 넷
+
+**명령을 보냈는데 VTD 가 반응이 없다 / 다른 지도가 올라와 있다**
+→ **`config.toml` 의 `host` 를 먼저 본다.** SCP 가 그 IP 로 나간다.
+  VTD 가 이 PC 에서 도는데 host 가 대회망 IP 면, 명령이 전부 허공으로 간다.
+  **그런데 아무 오류도 안 뜬다** (아래 7b 참조).
 
 **`자세 데이터를 못 받았습니다`**
 → 2번을 안 했거나 실패했다. `scripts/reload_scenario.sh` 를 다시 한다.
@@ -305,6 +310,74 @@ python3 -m unittest discover -s tests -v     # VTD 없이 돈다, 약 33초
 python3 tests/tcp_cutter.py --listen 19910 --to 9910 --cut-after 12 --cuts 3 &
 VTD_TASK_PORT=19910 ./bin/vtd drive_ego_route route_seq_test.csv 8.3
 ```
+
+---
+
+## 7b. SCP 가 조용히 실패한다 — 지도가 다르게 올라오는 원인
+
+**증상.** 시나리오를 올렸는데 다른 지도가 보인다. Scenario Editor 에 우리 맵이
+아닌 것이 떠 있다. `reload_scenario.sh` 는 `[1/4]`~`[4/4]` 를 다 찍고 정상 종료한다.
+
+**원인은 `<Layout>` 이 아니다.** 이걸 먼저 못 박아 둔다 —
+`HL_FMA_VTD_LivingLab_*.xml` 5개 사본(VTD 현재본·백업 2개·저장소 2개) **전부**
+`<Layout Database="…LivingLAB…opt.osgb" File="…/HL_FMA_VTD_LivingLab.xodr"/>` 를
+갖고 있다. 누락이 없다. [확인됨, 2026-09-10 전수 확인]
+
+**진짜 원인: SCP 가 `config.toml` 의 `host` 로 나가고, 실패해도 아무 말이 없다.**
+
+`scripts/_scp.sh` 는 `_env.sh` 를 통해 `VTD_HOST` 를 읽는다. 그 값은
+`config.toml` 의 `[net] host` 다. 지금 값은 대회망 IP (`192.168.50.11`) 다.
+VTD 가 **이 PC** 에서 돌고 있으면 `127.0.0.1` 에 열려 있는데, 명령은 대회망 IP
+로 나가서 아무 데도 닿지 않는다.
+
+그리고 `_scp.sh` 의 마지막 줄이 `... | grep -E "sendTestMessage|error|ERROR" || true`
+라서 **실패해도 출력 0줄 / 종료코드 0** 이다. 실측:
+
+```
+$ ./scripts/_scp.sh '<SimCtrl><Stop/></SimCtrl>'      # host 가 안 닿는 상태
+[종료코드 0]                                           # 출력이 한 줄도 없다
+```
+
+`reload_scenario.sh` 는 이 종료코드를 안 보므로 `[1/4] Stop … [4/4] Start` 를
+그대로 다 찍는다. **성공한 것과 화면이 똑같다.** [확인됨, 2026-09-10 실측]
+
+그래서 `LoadScenario` 가 도착하지 않고, VTD 는 **직전에 올라와 있던 시나리오를
+그대로 들고 있는다.** 데모 시나리오가 먼저 올라와 있었다면 그 지도가 보인다.
+
+**지도 지문 (도로 수로 한 번에 가른다)**
+
+| 지도 | 도로 수 | 어디서 오나 |
+|---|---|---|
+| `HL_FMA_VTD_LivingLab.xodr` | **651** | 우리 것 |
+| `Germany_2018.xodr` | **135** | `TrafficDemo.xml` 등 배포 데모 |
+
+**당일 절차에 넣을 것**
+
+1. 명령을 보내기 전에 **어디로 보내는지 먼저 확인한다.**
+
+   ```bash
+   . scripts/_env.sh && echo "$VTD_HOST:$VTD_SCP_PORT"
+   ```
+
+2. VTD 가 같은 PC 에서 돌면 `config.toml` 의 `host` 를 `127.0.0.1` 로 두거나
+   `VTD_HOST=127.0.0.1` 을 앞에 붙인다. 환경변수가 `config.toml` 을 이긴다.
+
+3. 올린 뒤 **지도가 맞는지 도로 수로 확인한다.** 화면만 보고 넘기지 않는다.
+
+4. `reload_scenario.sh` 의 기본 시나리오는 `HL_FMA_VTD_LivingLab_NewPlayer.xml`
+   이고, `race_day.sh` 가 쓰는 것은 `HL_FMA_VTD_LivingLab_EgoRoute.xml` 이다.
+   **다르다.** 당일에는 파일명을 반드시 인자로 준다.
+
+   ```bash
+   scripts/reload_scenario.sh HL_FMA_VTD_LivingLab_EgoRoute.xml
+   ```
+
+5. `<SimCtrl><Start/></SimCtrl>` 을 **두 번** 보내야 도는 경우가 있다.
+   [세션 A 보고, 2026-09-10] — 재현 조건은 아직 안 정해졌다. [미확인]
+   `simTime` 이 안 올라가면 Start 를 한 번 더 보낸다.
+
+**교훈: 실패해도 종료코드 0 인 명령은 "보냈다"를 "닿았다"로 착각하게 만든다.**
+보낸 쪽이 아니라 **받은 쪽 상태**로 확인한다 (도로 수, `simTime`).
 
 ---
 
