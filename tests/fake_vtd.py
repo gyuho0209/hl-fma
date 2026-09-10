@@ -148,6 +148,10 @@ class TaskServer(_Base):
 
     def __init__(self, port=0, *, route=None, speed=12.0, dynamic=False,
                  objects=None, **kw):
+        # 실물 9910 은 20 Hz 로 온다. VTD 시뮬 자체는 25 Hz 인데(moduleManager 의
+        # frm/t 가 정확히 25.000) 플러그인이 5프레임당 4개꼴로 내보낸다.
+        # 여기 기본값이 50 이면 시험이 실물보다 2.5배 빠른 주기로 돈다.
+        kw.setdefault("hz", 20.0)
         self.route = route              # [(x, y, traveled), ...]
         self.speed = speed
         self.dynamic = dynamic

@@ -59,6 +59,9 @@ class Lead:
                 self._still_since = None
 
         here = {"id": self.oid, "x": self.station, "y": 0.0, "speed": 0.0}
+        # 실물은 (77.6, 83.6] m 에서 잘린다. 그걸 흉내내야 '관측 시간' 판정이 뜻을 갖는다.
+        if srv is not None and self.station - srv.ego_dist > 80.0:
+            return None
         if self.trigger_t is None or self.act is None:
             return here
         dt = t - self.trigger_t
@@ -73,6 +76,24 @@ class Lead:
         return here
 
 
+class RearCar:
+    """자차 뒤를 따라오는 차. 항상 back [m] 뒤에 있고 speed 로 다가온다고 보고한다.
+
+    단계 A 의 뒤차 판정은 speed 필드와 자차 좌표계 위치만 보므로 이 형태로 충분하다.
+    """
+
+    def __init__(self, back=30.0, speed=12.0, oid=9):
+        self.back, self.speed, self.oid = back, speed, oid
+        self.srv = None
+
+    def __call__(self, t):
+        srv = self.srv
+        if srv is None:
+            return None
+        return {"id": self.oid, "x": srv.ego_dist - self.back, "y": 0.0,
+                "speed": self.speed}
+
+
 def straight_route(path, length=300.0, step=1.0):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -83,23 +104,31 @@ def straight_route(path, length=300.0, step=1.0):
             d += step
 
 
-class LeadCase(unittest.TestCase):
-    def drive(self, spec, seconds):
+class DriveHarness:
+    """가짜 서버에 컨트롤러를 붙여 돌리는 공통부. 이 클래스 자체는 시험이 아니다.
+
+    unittest.TestCase 를 상속하면 아래 두 시험 클래스가 서로의 시험까지 다시 돌린다.
+    한 번에 30초씩 걸리는 시험이라 그 중복이 그대로 시간이 된다.
+    """
+
+    def drive(self, spec, seconds, cruise=V_CRUISE):
+        specs = spec if isinstance(spec, (list, tuple)) else [spec]
         with tempfile.TemporaryDirectory() as d:
             route = Path(d) / "straight.csv"
             straight_route(route)
             with open(route) as f:
                 rows = [(float(r["x"]), float(r["y"]), float(r["traveled"]))
                         for r in csv.DictReader(f)]
-            srv = fake_vtd.TaskServer(0, route=rows, dynamic=True, objects=[spec])
-            spec.srv = srv
+            srv = fake_vtd.TaskServer(0, route=rows, dynamic=True, objects=specs)
+            for sp in specs:
+                sp.srv = srv
             srv.start()
             self.addCleanup(srv.stop)
             env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONUNBUFFERED": "1",
                    "VTD_HOST": "127.0.0.1", "VTD_TASK_PORT": str(srv.port)}
             p = subprocess.Popen(
                 [sys.executable, "-m", "vtd_tools", "drive_ego_route", str(route),
-                 str(V_CRUISE), "--ignore-lights", "--no-road-curv"],
+                 str(cruise), "--ignore-lights", "--no-road-curv"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 env=env, cwd=d)
             try:
@@ -127,6 +156,9 @@ class LeadCase(unittest.TestCase):
     def assert_stopped(self, spec, out):
         self.assertIsNotNone(spec.trigger_t,
                              "자차가 앞차 앞에서 멈추지 않았다\n" + out[-1500:])
+
+class LeadCase(DriveHarness, unittest.TestCase):
+    """정지 차량 앞에서 서고 다시 출발하는지."""
 
     # ---- 기존 동작 보존 ----
     def test_stops_behind_a_stopped_car(self):
@@ -167,6 +199,34 @@ class LeadCase(unittest.TestCase):
         self.assertGreater(self.v_at(srv, spec.trigger_t + 4.0), 1.0,
                            "비켜 줬는데 재출발하지 않았다\n" + out[-1500:])
         self.assertIn("통로에서 빠졌다", out, "비킴 확인 로그가 없다\n" + out[-1500:])
+
+
+class AvoidProbeCase(DriveHarness, unittest.TestCase):
+    """단계 A - '지금이라면 회피를 시작했을 것' 판정. 제어에는 안 쓰이고 로그만 나온다.
+
+    판정이 서려면 v >= 6.0 m/s 여야 하고(13.74*(23.7/v + 1.5) <= 75), 앞차까지 남은
+    거리가 29.7~75 m 구간이어야 한다. 그래서 순항 7.9, 앞차 station 100 으로 둔다.
+    이 창은 station 25~70 (약 45 m, 5.7초) 이고 필요한 연속 시간은 2.0초다.
+    """
+
+    LEAD_FAR = 100.0
+
+    def test_reports_avoidable_when_the_rear_is_clear(self):
+        spec = Lead(station=self.LEAD_FAR)
+        out, _srv = self.drive(spec, 32, cruise=7.9)
+        self.assertIn("지금이라면 회피를 시작했을 것", out,
+                      "뒤가 비었는데 회피 가능 판정이 안 나왔다\n" + out[-2500:])
+        self.assertIn("뒤 75m 비어 있음", out, out[-2500:])
+
+    def test_does_not_report_avoidable_with_a_rear_vehicle(self):
+        """이 시험이 이 작업의 핵심이다 - 뒤차가 있으면 판정이 서면 안 된다."""
+        spec = Lead(station=self.LEAD_FAR)
+        rear = RearCar(back=30.0, speed=12.0)
+        out, _srv = self.drive([spec, rear], 32, cruise=7.9)
+        self.assertNotIn("지금이라면 회피를 시작했을 것", out,
+                         "뒤차가 있는데 회피 가능 판정이 나왔다\n" + out[-2500:])
+        self.assertIn("뒤 30m 에 차량", out,
+                      "뒤차를 사유로 찍지 않았다\n" + out[-2500:])
 
 
 if __name__ == "__main__":

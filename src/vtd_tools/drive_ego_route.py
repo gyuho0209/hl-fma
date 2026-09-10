@@ -184,6 +184,40 @@ LEAD_GO_FLOOR  = 0.6   # m/s, 램프 시작값
 # 교착 판정에서 sig_holds 를 같이 본다.
 LEAD_STATIC_HOLD = 8.0  # s
 
+# --- 단계 A: 회피 예비 판정 (관측 전용) ---
+# "지금이라면 회피를 시작했을 것" 을 판정해 로그로만 남긴다. 제어에 안 쓴다.
+# 실제 횡오프셋을 넣을지는 이 로그를 보고 정한다.
+#
+# 왜 '정지 전' 인가. 정지에서 출발하면 차로 하나 옮기는 데 6.30초가 걸리고(순항 7.9,
+# 재출발 램프 포함) 접근속도 13.74 m/s 인 뒤차 기준 필요 여유가 83~98 m 다. 볼 수 있는
+# 거리(약 80 m)를 넘어 확인 자체가 불가능하다. 달리면서 시작하면 3.00초 / 38 m 라
+# 여유가 2배다. 그래서 판정은 정지하기 전에 서야 한다. (2026-09-10 계산)
+AVOID_WATCH    = 75.0   # m, 관측 상한. 컷오프 경계에서 객체가 깜빡이므로 그 밴드 밖에 둔다
+                        #    (data/*.bin 13개의 결번 18건이 전부 79.6~80.0 m 였다)
+AVOID_LANE_LON = 23.7   # m, 차로 하나 옮기는 데 드는 종방향 거리
+AVOID_DECIDE   = AVOID_LANE_LON + LEAD_MIN_GAP   # m, 이보다 가까워지면 이미 늦다
+AVOID_OBS      = 2.0    # s, 조건이 이만큼 연속 유지돼야 판정한다
+AVOID_CHAIN    = 12.0   # m, 정지 차량을 한 줄로 묶는 간격 (LEAD_MIN_GAP 의 2배)
+AVOID_STOPLINE = 15.0   # m, 줄 맨 앞 차 앞 이 안에 신호 정지선이 있으면 금지.
+                        #    조립값이다 - STOP_BEFORE 3.0 + 차 반길이 2.2 + 정지 오버슛 1.0
+                        #    의 2배. 우리 자료에 '신호에 걸려 선 차량' 표본이 0건이라
+                        #    (통로 안 정지차 1,453표본이 전부 시험용 A1 한 대) 실측을 못 했다.
+AVOID_REAR_HEAD = 1.5   # s, 뒤차에 남겨야 할 차간 시간
+AVOID_REAR_V   = 13.74  # m/s, 뒤차 속도를 못 봤을 때 가정할 값 (run_0907_0439 실측)
+AVOID_SAME_DIR = 0.5236 # rad(30도), 이 안이면 같은 방향으로 본다
+OBJ_RING_SEC   = 3.0    # s, id별로 들고 있을 이력 길이
+# 위 값들은 v >= 6.0 m/s 를 요구한다. 13.74*(23.7/v + 1.5) <= 75 를 풀면 v >= 5.99 다.
+# 즉 느리게 굴러가는 상태에서는 관측 범위가 필요 범위를 못 덮어 판정이 안 선다.
+
+
+def ego_frame(o, x, y, h):
+    """물체를 자차 좌표계로. (앞 +, 좌 +). 경로가 아니라 자차 기준이라 뒤도 잡힌다.
+
+    project_on_path 는 현재 인덱스 앞쪽 70점만 봐서 뒤 물체를 구조적으로 못 잡는다.
+    이 식은 run_0907_0439 의 추월 사례로 검증했다 (횡 여유 1.18 m - 세션 B 관측과 일치)."""
+    dx, dy = o["x"] - x, o["y"] - y
+    return (dx*math.cos(h) + dy*math.sin(h), -dx*math.sin(h) + dy*math.cos(h))
+
 # --- 통로 폭 ---
 # 고정 폭만 쓰면 넓은 물체를 놓친다. 예를 들어 LEAD_HALF_W=1.8 은 승용차(폭 1.8) 가
 # 횡 1.9 m 에 있을 때 무시하는데, 자차 반폭 0.943 + 상대 반폭 0.9 = 1.84 라 실제로는 스친다.
@@ -417,18 +451,104 @@ OBJ_HIST = {}          # id -> {"first_t", "last_t", "max_speed", "kind"}
 OBJ_STATIC_V = 0.15    # m/s, 이 아래만 본 객체를 '한 번도 안 움직였다' 로 본다
 
 
-def note_objects(objs, now):
+def note_objects(objs, now, x, y, h):
     for o in objs:
         r = OBJ_HIST.setdefault(o["id"], {"first_t": now, "max_speed": 0.0})
         r["last_t"] = now
         r["kind"] = o["kind"]
         r["max_speed"] = max(r["max_speed"], o["speed"])
+        # 최근 이력. 뒤차가 '옆 차로로 먼저 빠진 뒤' 추월하는 것을 사후에 읽으려면 필요하다.
+        fwd, left = ego_frame(o, x, y, h)
+        ring = r.setdefault("ring", [])
+        ring.append((now, fwd, left, o["speed"], o["heading"]))
+        while ring and now - ring[0][0] > OBJ_RING_SEC:
+            ring.pop(0)
 
 
 def is_static(oid):
     """최초 관측 이후 한 번도 움직인 적 없음. 없던 id 면 None(모름)."""
     r = OBJ_HIST.get(oid)
     return None if r is None else (r["max_speed"] < OBJ_STATIC_V)
+
+
+def avoid_probe(objs, x, y, h, v, idx, station, sig_id, sig_st, now):
+    """단계 A - '지금 회피를 시작할 수 있는 상황인가'. 제어에 안 쓴다.
+
+    (가능?, 사유) 를 돌려준다. 사유는 왜 되는지/안 되는지를 사람이 읽을 문장이다.
+    후보 자체가 없으면 사유를 비워서 조용히 있는다."""
+    # 1) 통로 안에 서 있는 차들을 경로상 거리 순으로 모은다
+    stalled = []
+    for o in objs:
+        if o["kind"] != "차량" or is_static(o["id"]) is not True:
+            continue
+        s_o, d_o = project_on_path(o["x"], o["y"], idx)
+        if s_o is None or abs(d_o) > corridor(o, LEAD_HALF_W):
+            continue
+        gap = s_o - station
+        if 0.0 < gap < AVOID_WATCH:
+            stalled.append((gap, o))
+    if not stalled:
+        return False, ""
+    stalled.sort(key=lambda z: z[0])
+
+    # 줄로 잇는다. 대기열은 배열에 다 보이므로 길이를 추정하지 않고 직접 센다.
+    chain = [stalled[0]]
+    for g, o in stalled[1:]:
+        if g - chain[-1][0] <= AVOID_CHAIN:
+            chain.append((g, o))
+    near_gap, near_o = chain[0]
+    head_gap = chain[-1][0]
+
+    # (a) 신호가 잡고 있다
+    if sig_id and (sig_st in TL_RED or sig_st in TL_YELLOW):
+        return False, "신호(id=%d 상태%d)가 잡고 있다" % (sig_id, sig_st)
+    # (b) 줄 맨 앞 차 앞에 신호 정지선이 있다
+    if stops:
+        near_line = [t_ for t_ in stops
+                     if 0.0 <= t_ - (station + head_gap) <= AVOID_STOPLINE]
+        if near_line:
+            return False, "줄 맨 앞 차 %.0fm 앞에 정지선(%.1f)" % (head_gap, near_line[0])
+        why = ""
+    else:
+        why = " [정지선자료없음]"
+    # (c) 줄이 관측 상한까지 이어진다 - 맨 앞을 못 봤다
+    if head_gap > AVOID_WATCH - 5.0:
+        return False, "줄이 %.0fm 까지 이어진다 - 맨 앞을 못 본다" % head_gap
+    # (d) 관측이 짧다
+    seen_for = now - OBJ_HIST.get(near_o["id"], {}).get("first_t", now)
+    if seen_for < AVOID_OBS:
+        return False, "관측 %.1fs (필요 %.1fs)" % (seen_for, AVOID_OBS)
+    # 결정 시점을 이미 지났다
+    if near_gap < AVOID_DECIDE:
+        return False, "이미 %.0fm - 결정 시점(%.0fm) 지남" % (near_gap, AVOID_DECIDE)
+
+    # 뒤차. 차로를 가리지 않는다 - 뒤차가 옆 차로로 먼저 빠진 뒤 추월한 실측이 있어
+    # '목표 차로가 지금 비었나' 로는 늦는다. 여유가 2배라 차로를 안 가려도 된다.
+    worst_v, worst_d = 0.0, None
+    for o in objs:
+        if o["kind"] != "차량":
+            continue
+        fwd, _left = ego_frame(o, x, y, h)
+        if fwd >= 2.0 or -fwd > AVOID_WATCH:
+            continue
+        dh = norm(o["heading"] - h)
+        if abs(dh) > AVOID_SAME_DIR:
+            continue                                   # 맞은편은 뺀다
+        close = o["speed"]*math.cos(dh) - v
+        if close > worst_v:
+            worst_v, worst_d = close, -fwd
+    if worst_d is not None:
+        return False, "뒤 %.0fm 에 차량(접근 %.1f m/s)" % (worst_d, worst_v)
+
+    # 관측 범위가 필요 범위를 덮는가. 못 덮으면 '비어 보이는 것' 이 근거가 못 된다.
+    t_lane = AVOID_LANE_LON / max(v, 1.0)
+    need = AVOID_REAR_V * (t_lane + AVOID_REAR_HEAD)
+    if need > AVOID_WATCH:
+        return False, "필요 %.0fm > 관측 %.0fm (v %.1f m/s 로는 확인 불가)" % (
+            need, AVOID_WATCH, v)
+
+    return True, "앞차 %.0fm(줄 %d대) · 뒤 %.0fm 비어 있음 · 진입 %.1fs 필요 %.0fm%s" % (
+        near_gap, len(chain), AVOID_WATCH, t_lane, need, why)
 
 buf = b""
 resync = False
@@ -501,6 +621,10 @@ lead_seen = None        # 마지막으로 통로 안에서 본 앞차 {"id", "ga
 lead_lost_at = None     # 그 앞차가 배열에서 사라지기 시작한 시각
 go_since = None         # 재출발 램프 시작 시각
 blocked_static = False  # 앞차가 영구 정지로 확정됨 (횡방향 회피가 붙을 자리)
+avoid_ok_since = None   # 단계 A 조건이 연속으로 성립하기 시작한 시각
+avoid_ok_said = 0.0     # '가능' 출력 throttle
+avoid_said = 0.0        # '불가' 출력 throttle
+avoid_note = ""         # 1초 로그에 붙일 짧은 표시
 t_start, last_log = time.time(), 0.0
 cam = None
 if USE_CAM:
@@ -536,7 +660,7 @@ try:
                   % (path[idx][2], _d, v, s.reconnects))
             continue
         x, y, h, t = state["x"], state["y"], state["h"], state["t"]
-        note_objects(state["objects"], t)
+        note_objects(state["objects"], t, x, y, h)
 
         dt = t - prev[2]
         if dt > 0.01:
@@ -760,6 +884,27 @@ try:
             if v > CREEP:
                 blocked_static = False             # 다시 움직이기 시작했으면 해제
 
+        # ---- 단계 A: 회피 예비 판정 (관측 전용, 제어에 안 쓴다) ----
+        _ok, _why = avoid_probe(state["objects"], x, y, h, v, idx, station,
+                                sig_id, sig_st, t)
+        if _ok:
+            if avoid_ok_since is None:
+                avoid_ok_since = t
+            _held = t - avoid_ok_since
+            avoid_note = " [회피가능 %.1fs]" % _held
+            if _held >= AVOID_OBS and t - avoid_ok_said > 3.0:
+                avoid_ok_said = t
+                print("** 지금이라면 회피를 시작했을 것 (%.1fs 연속) - %s" % (_held, _why))
+                print("**   station %.0f, v %.1f m/s. 제어는 그대로 간다 (관측 전용)."
+                      % (station, v))
+        else:
+            avoid_ok_since = None
+            avoid_note = (" [회피불가 %s]" % _why) if _why else ""
+            if _why and t - avoid_said > 5.0:
+                avoid_said = t
+                print("-- 회피 후보 있으나 안 됨: %s (station %.0f, v %.1f)"
+                      % (_why, station, v))
+
         accel = KP_SPEED * (v_t - v)
         if v_t < v:                            # 감속이 필요하면 더 단호하게
             accel = 1.8 * (v_t - v)
@@ -809,7 +954,7 @@ try:
                      ("%.0f" % R_here) if R_here is not None else "-",
                      Ld, st, lateral, sig_txt,
                      names.get(state["sig_state"], "?" ), state["sig_id"],
-                     cam_note + tl_note + ped_note + lead_note,
+                     cam_note + tl_note + ped_note + lead_note + avoid_note,
                      len(objs), near))
         time.sleep(0.02)
 except net.ConnectionLost as e:
