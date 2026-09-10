@@ -381,6 +381,30 @@ _slow = sum(1 for x in vplan if x < V_CRUISE - 0.05)
 print("속도 계획: %d/%d 점이 순항속도 미만, 최저 %.2f m/s" % (_slow, len(vplan), min(vplan)))
 
 state = {"x": None, "y": 0.0, "h": 0.0, "t": 0.0, "sig_id": 0, "sig_state": 0, "objects": []}
+
+# --- 관측 전용: id별 이력 ---
+# 제어에 안 쓴다. 사전테스트에서 (1) 다객체 상황에서 id 가 안정적인가
+# (2) 공사물이 배열에 뜨는가 를 로그로 남기는 것이 목적이다.
+# id 안정성은 단일 객체(id=2)에서만 실측됐다 - 다객체는 미확인.
+#   근거: data/run_0907_*.bin 6개에서 고유 id 가 1개뿐이었고, 그 id=2 는
+#         755프레임 결번(컷오프 밖) 뒤에도 같은 id 로 돌아왔다 (2026-09-10 실측).
+OBJ_HIST = {}          # id -> {"first_t", "last_t", "max_speed", "kind"}
+OBJ_STATIC_V = 0.15    # m/s, 이 아래만 본 객체를 '한 번도 안 움직였다' 로 본다
+
+
+def note_objects(objs, now):
+    for o in objs:
+        r = OBJ_HIST.setdefault(o["id"], {"first_t": now, "max_speed": 0.0})
+        r["last_t"] = now
+        r["kind"] = o["kind"]
+        r["max_speed"] = max(r["max_speed"], o["speed"])
+
+
+def is_static(oid):
+    """최초 관측 이후 한 번도 움직인 적 없음. 없던 id 면 None(모름)."""
+    r = OBJ_HIST.get(oid)
+    return None if r is None else (r["max_speed"] < OBJ_STATIC_V)
+
 buf = b""
 resync = False
 
@@ -482,6 +506,7 @@ try:
                   % (path[idx][2], _d, v, s.reconnects))
             continue
         x, y, h, t = state["x"], state["y"], state["h"], state["t"]
+        note_objects(state["objects"], t)
 
         dt = t - prev[2]
         if dt > 0.01:
@@ -672,6 +697,24 @@ try:
 
         if t - last_log > 1.0:
             last_log = t
+            # 슬롯 포화 - 이 너머는 안 보인다 (probe_obj 에는 있고 주행 코드엔 없었다)
+            if len(state["objects"]) >= OBJ_COUNT:
+                print("!! 슬롯 포화 %d/%d - 더 먼 물체는 배열에 없다"
+                      % (len(state["objects"]), OBJ_COUNT))
+            # 경로를 침범한 정적 물체. 감속하지 않는다 - 기록만 한다.
+            # kind()=="장애물" 은 보행자/선행차 어느 분기에도 안 걸리므로
+            # 지금 코드는 이걸 보고도 그냥 지나간다. 그 사실을 눈에 보이게 한다.
+            for o in state["objects"]:
+                if o["kind"] != "장애물" or is_static(o["id"]) is not True:
+                    continue
+                s_o, d_o = project_on_path(o["x"], o["y"], idx)
+                if s_o is None or not (0.0 < s_o - station < 60.0):
+                    continue
+                if abs(d_o) <= corridor(o, LEAD_HALF_W):
+                    print("!! 정적물 id=%d %.0fm 앞 통로 안 (횡 %.1fm, %.2fx%.2fx%.2f)"
+                          " - 현재 감속하지 않는다"
+                          % (o["id"], s_o - station, abs(d_o),
+                             o["length"], o["width"], o["height"]))
             names = {0: "소등", 1: "적", 2: "황", 3: "녹", 4: "좌", 5: "녹살", 6: "점멸"}
             objs = state["objects"]
             near = ",".join("%s%.0fm" % (o["kind"], math.hypot(o["x"]-x, o["y"]-y))
