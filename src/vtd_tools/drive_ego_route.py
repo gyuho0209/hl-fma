@@ -1012,6 +1012,31 @@ state = {"x": None, "y": 0.0, "h": 0.0, "t": 0.0, "sig_id": 0, "sig_state": 0, "
 OBJ_HIST = {}          # id -> {"first_t", "last_t", "max_speed", "kind"}
 OBJ_STATIC_V = 0.15    # m/s, 이 아래만 본 객체를 '한 번도 안 움직였다' 로 본다
 
+# 움직이는 차량 기록. 제어에는 안 쓴다 - 교통 차(Lead Vehicle 등)가 차로변경·회전을
+# 어떻게 하는지(걸린 거리·시간, 횡방향 궤적 모양, 회전 속도) 나중에 보려는 자료다.
+# 한 번이라도 움직인 '차량' 만, 매 프레임 한 줄. 경로 투영은 나중에 오프라인으로 한다.
+TRAFFIC_LOG = _os.environ.get("TRAFFIC_LOG",
+                              "/tmp/traffic_%d.csv" % int(time.time()))
+_traffic_f = None
+
+
+def log_traffic(objs, now, x, y, h, station):
+    global _traffic_f
+    for o in objs:
+        if o["kind"] != "차량" or is_static(o["id"]) is not False:
+            continue
+        if _traffic_f is None:
+            try:
+                _traffic_f = open(TRAFFIC_LOG, "w")
+            except OSError:
+                return
+            _traffic_f.write("t,id,x,y,heading,speed,length,width,"
+                             "ego_x,ego_y,ego_h,ego_station\n")
+            print("교통 차량 기록: %s" % TRAFFIC_LOG)
+        _traffic_f.write("%.3f,%d,%.3f,%.3f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.2f\n"
+                         % (now, o["id"], o["x"], o["y"], o["heading"], o["speed"],
+                            o["length"], o["width"], x, y, h, station))
+
 
 def note_objects(objs, now, x, y, h):
     for o in objs:
@@ -1367,6 +1392,7 @@ try:
             continue
         x, y, h, t = state["x"], state["y"], state["h"], state["t"]
         note_objects(state["objects"], t, x, y, h)
+        log_traffic(state["objects"], t, x, y, h, path[idx][2])
 
         dt = t - prev[2]
         if dt > 0.01:
