@@ -68,6 +68,8 @@ FIN_WOK = 2.6        # m, 이 폭 이상 열린 차로만 향한다 (새로 열�
 FIN_SMOOTH = 6       # 점(1 m 간격), 램프 모서리를 둥글게 하는 이동평균 반폭
 FIN_INSIDE = 0.30    # m, 차로 옮기는 동안 경로점이 같은 방향 주행차로 영역 안으로 이만큼은 들어와 있어야 한다
 FIN_SCAN = 25.0      # m, 끝 도로를 찾으려고 경로 끝에서 거꾸로 훑는 거리 (check_finish 와 같다)
+TURN_DEG = 35.0      # 도, 교차로 전후 방향 변화가 이보다 크면 회전으로 본다 (route_turns 의 45 보다 조금 낮게)
+TURN_BLEND = 10      # 점, 회전 차로 맞춤의 이음새를 교차로 점 몇 개에 걸쳐 비스듬히 잇나
 
 
 def _fin_lanes(rid, s, d):
@@ -238,6 +240,183 @@ def align_finish_lane(pts, wx, wy):
     rep.append("  경로 길이 %.1f -> %.1f m" % (pts[-1][2], out[-1][2]))
     return out, rep
 
+
+def _shift_on_road(pts, i_in, i_end, rid, t_goal_fn, settle, what):
+    """pts[i_in..i_end] (도로 rid 위의 연속 구간) 의 횡 위치를 램프로 목표 차로에 맞춘다.
+
+    align_finish_lane 의 3~5 단계를 도로 중간 구간용으로 떼어 낸 것이다. t_goal_fn(fin_lanes,
+    t_end) -> (tgt lane id, cur lane id, t_goal, note) 로 목표를 정한다. (새 pts, 보고 줄들).
+    맞출 수 없으면 pts 그대로 + '!!' 줄. 뒤따르는 점들의 traveled 는 호출부가 다시 잰다."""
+    samples_r = [q for q in _SAMPLES if q[2] == rid]
+    rlen = net.length[rid]
+
+    def on_road(px, py):
+        q = min(samples_r, key=lambda z: (z[0] - px) ** 2 + (z[1] - py) ** 2)
+        h = q[4]
+        u = (px - q[0]) * math.cos(h) + (py - q[1]) * math.sin(h)
+        t = -(px - q[0]) * math.sin(h) + (py - q[1]) * math.cos(h)
+        return min(max(q[3] + u, 0.0), rlen), t, h
+
+    s_in, t_in, _ = on_road(pts[i_in][0], pts[i_in][1])
+    s_end, t_end, _ = on_road(pts[i_end][0], pts[i_end][1])
+    d = 1 if s_end >= s_in else -1
+    if abs(s_end - s_in) < 5.0:
+        return pts, ["!! %s: 도로 %s 위 구간이 %.1f m 뿐이다 - 안 맞춤" % (what, rid, abs(s_end - s_in))]
+    s_end_c = min(max(s_end, 1e-3), rlen - 1e-3)
+    fin = _fin_lanes(rid, s_end_c, d)
+    if not fin:
+        return pts, ["!! %s: 도로 %s 끝 단면에 같은 방향 주행차로가 없다 - 안 맞춤" % (what, rid)]
+    got = t_goal_fn(fin, t_end, on_road)
+    if got is None:
+        return pts, ["!! %s: 도로 %s 목표 차로를 못 정했다 - 안 맞춤" % (what, rid)]
+    tgt, cur, t_goal, note = got
+    if tgt == cur:
+        return pts, ["%s: 이미 맞는 차로 (road %s xodr %+d) - 경로 그대로" % (what, rid, cur)]
+    wok = min(FIN_WOK, 0.9 * fin[tgt][1])
+    n = max(2, int(abs(s_end - s_in)))
+    ss = [s_in + (s_end - s_in) * k / n for k in range(n + 1)]
+    des, spans = [], []
+    for k, s in enumerate(ss):
+        lt = _fin_lanes(rid, min(max(s, 1e-3), rlen - 1e-3), d)
+        ok = [c for c, w in lt.values() if w >= wok]
+        spans.append([(c - w / 2, c + w / 2) for c, w in lt.values()])
+        if k <= FIN_SMOOTH:
+            des.append(t_in)
+            continue
+        des.append(min(ok, key=lambda c: abs(c - t_goal)) if ok else (des[-1] if des else t_in))
+    step = abs(ss[1] - ss[0])
+    chosen = None
+    for slope in FIN_SLOPES:
+        tp = [t_in]
+        for k in range(1, len(ss)):
+            dv = des[k] - tp[-1]
+            tp.append(tp[-1] + max(-slope * step, min(slope * step, dv)))
+        sm = tp[:]
+        for k in range(1, len(tp) - 1):
+            hw = min(FIN_SMOOTH, k, len(tp) - 1 - k)
+            sm[k] = sum(tp[k - hw:k + hw + 1]) / (2 * hw + 1)
+        reach = next((k for k in range(len(sm))
+                      if all(abs(sm[j] - des[j]) <= FIN_REACH for j in range(k, len(sm)))), None)
+        if reach is not None and abs(s_end - ss[reach]) >= settle and abs(sm[-1] - t_goal) <= FIN_REACH:
+            chosen = (slope, sm, reach)
+            break
+    if chosen is None:
+        return pts, ["!! %s: 도로 %s 가 짧아 기울기 %.2f 로도 끝 %.0f m 앞까지 xodr %+d 에 못 닿는다 - 안 맞춤"
+                     % (what, rid, FIN_SLOPES[-1], settle, tgt)]
+    slope, sm, reach = chosen
+
+    def _outside(k):
+        sp = spans[k]
+        if not sp:
+            return True
+        if not any(lo - 1e-6 <= sm[k] <= hi + 1e-6 for lo, hi in sp):
+            return True
+        return not (min(lo for lo, _ in sp) + FIN_INSIDE <= sm[k] <= max(hi for _, hi in sp) - FIN_INSIDE)
+    bad = [ss[k] for k in range(len(ss)) if _outside(k)]
+    if bad:
+        return pts, ["!! %s: 옮기는 경로가 도로 %s s %.1f~%.1f 에서 같은 방향 주행차로 밖으로 나간다 - 안 맞춤"
+                     % (what, rid, min(bad), max(bad))]
+    geoms = net.roads[rid]
+    seg = [X.road_point(geoms, min(max(s, 0.0), rlen), t)[:2] for s, t in zip(ss, sm)]
+    out = list(pts[:i_in]) + [(x, y, 0.0) for x, y in seg] + list(pts[i_end + 1:])
+    k0 = next((k for k in range(len(sm)) if abs(sm[k] - t_in) > 0.05), 0)
+    rep = ["%s: road %s xodr %+d -> %+d%s, 횡 %.2f m" % (what, rid, cur, tgt, note, abs(t_goal - t_end)),
+           "  차로 옮김 도로 s %.1f ~ %.1f, 기울기 %.3f m/m, 도로 끝 %.0f m 앞에 목표 차로 도착"
+           % (ss[k0], ss[reach], slope, abs(s_end - ss[reach]))]
+    return out, rep
+
+
+def _retravel(pts):
+    out, acc, last = [], 0.0, None
+    for x, y, _ in pts:
+        if last is not None:
+            dd = math.hypot(x - last[0], y - last[1])
+            if dd < 0.2:
+                continue
+            acc += dd
+        out.append((x, y, acc))
+        last = (x, y)
+    return out
+
+
+def align_turn_lanes(pts, full_path):
+    """교차로 회전 앞 도로에서 차로를 옮겨, 연결도로가 시작하는 차로로 들어간다 (2026-09-12).
+
+    centerline() 은 도로마다 '직전 점에서 가장 가까운 차로' 를 고르므로 2차로에서 좌회전하거나
+    8차로에서 3차로째에서 우회전하는 경로가 나온다 (규호 관찰, 2026-09-12). 교차로 연결도로는
+    xodr 에서 진입 도로의 특정 차로 끝에서 시작한다 - 좌회전이면 안쪽(1차로), 우회전이면
+    바깥쪽. 그래서 '연결도로 시작점을 품는 진입 도로 차로' 를 목표로 잡으면 방향 규칙을 따로
+    두지 않아도 맞는 차로가 된다. 직진 연결도로는 보통 지금 차로에서 시작하므로 안 바뀐다.
+    옮기는 램프·검사는 종료 차로 맞춤과 같다 (_shift_on_road)."""
+    rep = []
+    is_j = RL.load_junction_flag(X.DEFAULT_XODR)
+
+    def plain_road(px, py):
+        c = RL.snap_candidates(_SAMPLES, _GRID, px, py)
+        if not c:
+            return None
+        best, how, _ = RL.pick_road(net, is_j, c, px, py)
+        return best[2] if how == "plain" else None
+
+    road_of = [plain_road(x, y) for x, y, _ in pts]
+    i = 0
+    n_done = 0
+    while i < len(pts):
+        if road_of[i] is None:
+            i += 1
+            continue
+        rid = road_of[i]
+        j = i
+        while j + 1 < len(pts) and road_of[j + 1] == rid:
+            j += 1
+        # 이 도로 뒤에 교차로 점이 오나
+        k = j + 1
+        if k < len(pts) and road_of[k] is None and k + 1 < len(pts):
+            # 회전 방향은 경로 자체의 방향 변화로 잰다: 진입 도로 끝 방향 vs 교차로를 빠져나온 뒤 방향.
+            # (연결도로 시작점을 진입 도로에 투영해 차로를 잡는 방법은 이 맵에서 안 된다 - 연결도로가
+            #  바깥 차로 끝에서 시작하거나 첫 점부터 굽어 있어 엉뚱한 차로가 잡혔다. 2026-09-12 실측)
+            q = k
+            while q + 1 < len(pts) and road_of[q] is None:
+                q += 1
+            h_in = math.atan2(pts[j][1] - pts[max(0, j - 4)][1], pts[j][0] - pts[max(0, j - 4)][0])
+            h_out = math.atan2(pts[min(len(pts) - 1, q + 4)][1] - pts[q][1], pts[min(len(pts) - 1, q + 4)][0] - pts[q][0])
+            dh = math.degrees((h_out - h_in + math.pi) % (2 * math.pi) - math.pi)
+            turn = "좌" if dh > TURN_DEG else ("우" if dh < -TURN_DEG else None)
+            if turn is not None:
+                def goal(fin, t_end, on_road, turn=turn):
+                    cur = min(fin, key=lambda l: abs(fin[l][0] - t_end))
+                    # 좌회전 = 안쪽(|id| 최소) 차로, 우회전 = 바깥(|id| 최대) 차로
+                    tgt = min(fin, key=lambda l: abs(l)) if turn == "좌" else max(fin, key=lambda l: abs(l))
+                    return tgt, cur, fin[tgt][0], " (%s회전 %.0f도)" % (turn, abs(dh))
+                new, r = _shift_on_road(pts, i, j, rid, goal, FIN_SETTLE, "회전 차로 맞춤(station %.0f)" % pts[j][2])
+                if new is not pts:
+                    n_done += 1
+                    # 이음새: 옮긴 끝과 원래 교차로 첫 점 사이의 어긋남을 교차로 점 몇 개에 걸쳐 줄인다.
+                    # 연결도로 점은 원래 차로에서 이어지는 자리에 있어서, 그대로 두면 한 차로 폭을
+                    # 1 m 에 건너는 꺾임이 된다. 교차로 안이라 차로 번호가 없으니 비스듬히 잇는다.
+                    q0 = len(new) - (len(pts) - (j + 1))          # 바뀌지 않은 꼬리의 시작 (교차로 첫 점)
+                    vx, vy = new[q0 - 1][0] - pts[j][0], new[q0 - 1][1] - pts[j][1]
+                    for m in range(TURN_BLEND):
+                        idx = q0 + m
+                        if idx >= len(new) or road_of[j + 1 + m] is not None:
+                            break
+                        f = 1.0 - (m + 1) / (TURN_BLEND + 1)
+                        new[idx] = (new[idx][0] + vx * f, new[idx][1] + vy * f, 0.0)
+                    pts = _retravel(new)
+                    road_of = road_of[:i] + [plain_road(x, y) for x, y, _ in pts[i:]]   # 바뀐 구간부터 다시 붙인다
+                    j = i
+                    while j + 1 < len(pts) and road_of[j + 1] == rid:
+                        j += 1
+                rep.extend(r)
+        i = j + 1
+    rep.append("회전 차로 맞춤: 교차로 진입 %d곳 조정" % n_done)
+    return pts, rep
+
+
+_SAMPLES, _GRID = RL.build_grid(net.roads)
+pts, _turn_rep = align_turn_lanes(pts, full_path)
+for _l in _turn_rep:
+    print(_l)
 
 pts, _fin_rep = align_finish_lane(pts, waypoints[-1][1], waypoints[-1][2])
 for _l in _fin_rep:
