@@ -654,6 +654,12 @@ def load_lanes(p):
             return float(v)
         except (TypeError, ValueError):
             return None
+
+    def nums(v):
+        try:
+            return [float(z) for z in v.split(";")] if v else []
+        except (AttributeError, ValueError):
+            return []
     out = [{"station": float(r["station"]),
             "junction": r.get("junction", "") == "1",
             "n_lanes": num(r.get("n_lanes")), "my_lane": num(r.get("my_lane")),
@@ -661,7 +667,13 @@ def load_lanes(p):
             "junc_ahead": num(r.get("junc_ahead")),
             "left_t": num(r.get("left_t")), "right_t": num(r.get("right_t")),
             "left_dt": num(r.get("left_dt")), "left_mark": r.get("left_mark", ""),
-            "right_dt": num(r.get("right_dt")), "right_mark": r.get("right_mark", "")}
+            "right_dt": num(r.get("right_dt")), "right_mark": r.get("right_mark", ""),
+            # 다차로 계획용 (route_lanes 2026-09-12). 옛 표에는 없다 -> 빈 목록 / None
+            "cs": nums(r.get("lane_cs")), "ws": nums(r.get("lane_ws")),
+            "bm": (r.get("lane_bm") or "").split(";") if r.get("lane_bm") else [],
+            "drv": ((num(r.get("drv_r")), num(r.get("drv_l")))
+                    if num(r.get("drv_r")) is not None and num(r.get("drv_l")) is not None
+                    else None)}
            for r in rows]
     out.sort(key=lambda z: z["station"])
     print("차로 표 %d점 로드 (횡오프셋 회피 사용 가능)" % len(out))
@@ -669,6 +681,12 @@ def load_lanes(p):
 
 
 lanes = load_lanes(LANES_CSV)
+# 다차로 계획 모드. 아래 '다차로 계획' 블록 참조. 표에 lane_cs 가 없으면(옛 표) 옛 동작이다.
+MULTI = (not ("--avoid-classic" in sys.argv)) and any(r["cs"] for r in lanes)
+if lanes:
+    print("회피 모드: %s" % ("다차로 계획 (최대 %d차로, 양쪽, 중앙선·보도 밖 금지)" % 2 if MULTI
+                          else ("옛 방식 (--avoid-classic)" if "--avoid-classic" in sys.argv
+                                else "!! 옛 방식 - 차로표에 lane_cs 없음 (run_course.sh 로 표를 다시 만들 것)")))
 
 # '나갔다 돌아올 수 있는 구간' 표 (route_avoid). 없으면 회피를 끈다 - 구간표 없이
 # 나가면 교차로 앞에서 못 돌아오고 갇힌다.
@@ -969,6 +987,263 @@ def standoff_room(st, o, gap, v):
     return s_o + OFF_PASS <= end                       # (c)
 
 
+# ===================== 다차로 계획 (2026-09-12) =====================
+# 목표가 바뀌었다 (규호, 2026-09-12 새벽): "차량을 최대한 잘 피하되 중앙선과 보도블럭은 절대
+# 밟지 않는다." 옛 회피(구간표가 정한 한쪽 옆 차로 하나)는 slalom10 에서 57 m 에 갇혔다 -
+# 58.5 의 차와 62.5 의 옆차가 두 차로를 같이 막는데 두 칸 옆 차로는 비어 있었다.
+#
+# 여기서는 차로표의 lane_cs(같은 방향 주행차로 전부의 중심)로 차로마다 '앞이 몇 m 비었나' 를
+# 재고, 가장 길게 빈 차로로 최대 AVOID_MAX_LANES 칸까지 옮긴다. 양쪽 다 본다.
+#   - 같은 방향 주행차로 묶음 [drv_r, drv_l] 밖은 후보가 아니다 -> 중앙선·보도는 구조적으로
+#     못 나간다. clamp_offset 이 매 프레임 오프셋을 그 안으로 자른다 (2중 안전망).
+#   - 실선(solid)은 '막는 조건' 이 아니라 '비용' 이다. 정지 차량 뒤에 서서 관통하는 것(-6,
+#     충돌)보다 실선 차로변경(-3)이 싸다. 갈 데가 없을 때만 넘는다.
+#   - 옛 회피 구간표(avoid.csv)는 발동 조건에 안 쓴다. 교차로 전 복귀는 junc_ahead 로 직접 잰다.
+#   - 기동은 셋 중 하나다: 순항(기울기 0.135) -> 안 되면 저속(0.27, 속도를 SLOW_V_CAP 까지
+#     줄이고 달리며) -> 안 되면 standoff 에 서서 정지 기동(0.27). 순항 기울기로는 차로 하나에
+#     23.7 m 가 들어 두 칸이면 47 m 인데, 저속 기울기면 12 m 라 좁은 틈에서도 나간다.
+# --avoid-classic 이면 이 계획기를 끄고 옛 동작 그대로다. 차로표에 lane_cs 가 없어도 옛 동작이다.
+AVOID_CLASSIC = "--avoid-classic" in sys.argv
+AVOID_MAX_LANES = 2      # 한 번에 옮기는 최대 차로 수
+LANE_W_NOM = 3.2         # m, 차로 하나 옮기는 횡거리의 대표값 (기동 길이 계산용)
+LANE_GAIN_MIN = 10.0     # m, 옆 차로가 지금 차로보다 이만큼은 더 비어야 옮긴다 (왔다갔다 방지)
+LANE_SOLID_COST = 20.0   # m, 실선 하나 넘는 비용 (빈 거리에서 뺀다)
+LANE_CHANGE_COST = 5.0   # m, 차로 하나 옮기는 비용
+LANE_PATH_BONUS = 3.0    # m, 경로 차로(원래 차로)를 조금 더 쳐 준다
+EDGE_MARGIN = 0.15       # m, 차로 묶음 가장자리에서 차체까지 남길 여유
+SLOW_V_CAP = 4.0         # m/s, 저속 기울기(0.27)로 달리며 옮길 때의 속도 상한. creep_cap() 4.3 아래
+LANE_LOOK = AVOID_WATCH  # m, 빈 거리를 재는 상한
+LANE_SCAN = 5.0          # m, 차로가 계속되는지 표를 훑는 간격
+RETURN_FREE = LANE_LOOK - 5.0   # m, 원래 차로가 이만큼 비어 보이면 돌아간다
+RETURN_SOLID_WAIT = 30.0        # m, 복귀에 실선을 넘어야 하면 마감 여유가 이 아래로 줄 때까지 기다린다
+PLAN = {}                # avoid_probe 가 세운 마지막 계획 (단계 B 가 읽는다)
+PLAN_STATE = {"r": 0}    # 지금 목표 차로의 상대 번호 (0 = 경로 차로). 단계 B 가 갱신한다
+
+
+def project_signed(px, py, from_idx, span=70):
+    """project_on_path 와 같되 횡거리에 부호를 준다 (+ 좌). (station, 부호 횡거리) / (None, None).
+
+    project_on_path 는 hypot 이라 좌우가 없다. 오프셋 0 일 때는 abs 와 같아 차이가 없지만,
+    두 칸 옆 차로에 나가 있을 때 반대쪽 두 칸 옆 차가 '통로 안' 으로 잡힌다. 다차로 모드는
+    이걸 쓴다."""
+    best = (None, None, 1e18)
+    for i in range(from_idx, min(from_idx + span, len(path) - 1)):
+        ax, ay, sa = path[i]
+        bx, by, sb = path[i + 1]
+        dx, dy = bx - ax, by - ay
+        L2 = dx*dx + dy*dy
+        if L2 < 1e-12:
+            continue
+        u = max(0.0, min(1.0, ((px-ax)*dx + (py-ay)*dy) / L2))
+        cx, cy = ax + u*dx, ay + u*dy
+        d = math.hypot(px - cx, py - cy)
+        if d < best[2]:
+            sgn = 1.0 if (dx*(py - cy) - dy*(px - cx)) >= 0.0 else -1.0
+            best = (sa + u*(sb-sa), sgn*d, d)
+    return best[0], best[1]
+
+
+def clamp_offset(row, off):
+    """차체가 같은 방향 주행차로 묶음 [drv_r, drv_l] 안에 머물게 오프셋을 자른다.
+
+    중앙선(drv_l 너머)과 보도(drv_r 너머)를 막는 마지막 안전망이다. 표가 없거나 교차로면
+    손대지 않는다. 묶음이 차폭보다 좁으면(테이퍼) 어느 쪽으로 자를 근거가 없어 그대로 둔다."""
+    if row is None or row["junction"] or row["drv"] is None:
+        return off
+    lo = row["drv"][0] + EGO_HALF_W + EDGE_MARGIN
+    hi = row["drv"][1] - EGO_HALF_W - EDGE_MARGIN
+    if lo > hi:
+        return off
+    return max(lo, min(hi, off))
+
+
+def lane_free(objs, idx, station, row, pose=None):
+    """차로마다 앞이 몇 m 비었나. {r: [free_m, 막는 물체]}. r = 경로 차로 기준 상대 번호 (+ 좌).
+
+    막는 물체 = 처음 본 뒤 한 번도 안 움직인 차량·장애물(콘). 보행자는 종방향 로직이 세운다.
+    물체가 어느 차로에 있는지는 **그 물체 자리의** 차로 중심으로 판정한다 (차로 폭이 변한다).
+    옆에 나란히 있는 차(앞범퍼가 아직 뒷축 앞)는 그 차로를 0 m 로 막는다 - 들어가면 안 된다.
+    pose=(x,y,h) 를 주면 뒤에 있는 물체를 자차 좌표계로 거른다. project_signed 는 앞쪽만 훑어
+    지나친 차가 첫 점에 붙어 gap 0·엉뚱한 횡거리로 나온다 (Stop165 실측 2026-09-12: 지나친
+    차가 두 칸 옆 차로를 '0 m' 로 막았다)."""
+    if row is None or row["junction"] or not row["cs"] or not row["my_lane"]:
+        return None
+    L = row["cs"]
+    k0 = int(row["my_lane"]) - 1
+    free = {k - k0: [LANE_LOOK, None] for k in range(len(L))}
+    for o in objs:
+        if o["kind"] not in RAM_KINDS or is_static(o["id"]) is not True:
+            continue
+        if pose is not None:
+            fwd, _lf = ego_frame(o, *pose)
+            if fwd < -o["length"] - 1.0:
+                continue                                  # 앞범퍼가 뒷축 뒤 - 지나쳤다
+        s_o, d_o = project_signed(o["x"], o["y"], idx)
+        if s_o is None:
+            continue
+        gap = s_o - station
+        if pose is not None and fwd < 0.0:
+            gap = fwd                                     # 나란히 있는 차: 투영 대신 자차 기준
+        if gap < -o["length"] - 1.0 or gap >= LANE_LOOK:
+            continue
+        r2 = lane_at(s_o)
+        if r2 is not None and not r2["junction"] and r2["cs"] and r2["my_lane"]:
+            L2, k02 = r2["cs"], int(r2["my_lane"]) - 1
+        else:
+            L2, k02 = L, k0
+        half = EGO_HALF_W + o["width"] * 0.5 + SIDE_MARGIN
+        for k, c in enumerate(L2):
+            if abs(d_o - c) < half:
+                r = k - k02
+                if r in free and max(0.0, gap) < free[r][0]:
+                    free[r] = [max(0.0, gap), o]
+    return free
+
+
+def free_shift(free, ds):
+    """지금 잰 빈 거리를 ds 만큼 앞의 지점 기준으로 옮긴다 (standoff 지점 판정용)."""
+    return {r: [max(0.0, f - ds), o] for r, (f, o) in free.items()}
+
+
+def lane_continues(station, r, reach):
+    """상대 차로 r 이 station 부터 reach 만큼 앞까지 계속 있는가 (교차로 아님, 폭 >= 차폭+여유)."""
+    st_ = station
+    while st_ <= station + reach:
+        r2 = lane_at(st_)
+        if r2 is None or r2["junction"] or not r2["cs"] or not r2["my_lane"]:
+            return False
+        k = r + int(r2["my_lane"]) - 1
+        if k < 0 or k >= len(r2["cs"]) or r2["ws"][k] < OFF_KEEP_W:
+            return False
+        st_ += LANE_SCAN
+    return True
+
+
+def solids_between(row, r_a, r_b):
+    """row 지점에서 상대 차로 r_a 에서 r_b 로 가며 넘는 실선 수. 표가 없으면 None."""
+    if row is None or row["junction"] or not row["cs"] or not row["my_lane"]:
+        return None
+    k0 = int(row["my_lane"]) - 1
+    n = 0
+    for m in range(min(r_a, r_b), max(r_a, r_b)):
+        b = m + k0
+        if 0 <= b < len(row["bm"]) and row["bm"][b].startswith("solid"):
+            n += 1
+    return n
+
+
+def plan_lane(free, row, station, r_cur, slope, v, want_gain=True):
+    """지금 차로 r_cur 대신 갈 차로. (계획 dict, 사유) - 계획이 None 이면 사유가 이유다.
+
+    slope 가 OFF_SLOPE_SLOW 면 '속도를 SLOW_V_CAP 까지 줄여 저속 기울기로 옮기는' 계획이라
+    감속 거리가 앞에 붙는다. v=0 을 주면 서 있는 상태(standoff)에서의 계획이다.
+    want_gain=False 는 복귀 판정용 - 원래 차로가 지금보다 더 빌 필요는 없고 갈 수만 있으면 된다."""
+    L, W, B = row["cs"], row["ws"], row["bm"]
+    k0 = int(row["my_lane"]) - 1
+    if r_cur not in free:
+        return None, "지금 차로 %+d 가 표에 없다" % r_cur
+    cur_free = free[r_cur][0]
+    lon = LANE_W_NOM / slope
+    d_dec = 0.0
+    if slope == OFF_SLOPE_SLOW and v > SLOW_V_CAP:
+        d_dec = (v*v - SLOW_V_CAP*SLOW_V_CAP) / (2.0*LEAD_BRAKE)
+    need_cur = d_dec + lon + LEAD_GAP_NOM        # 첫 칸을 벗어나기 전에 막는 물체에 닿으면 안 된다
+    if cur_free < need_cur:
+        return None, "지금 차로 여유 %.0f < 필요 %.0f (기울기 %.3f)" % (cur_free, need_cur, slope)
+    ja = row["junc_ahead"]
+    best, why = None, []
+    for r in sorted(free, key=lambda z: (abs(z - r_cur), -z)):
+        n = abs(r - r_cur)
+        if r == r_cur or n > AVOID_MAX_LANES:
+            continue
+        k = r + k0
+        if k < 0 or k >= len(L):
+            continue
+        fr = free[r][0]
+        if want_gain and fr < cur_free + LANE_GAIN_MIN:
+            why.append("%+d:%.0f" % (r, fr))
+            continue
+        step = 1 if r > r_cur else -1
+        ok, solids, m = True, 0, r_cur
+        for i in range(1, n + 1):
+            m_prev, m = m, r_cur + step*i
+            b = min(m_prev, m) + k0                       # bm[k] = k 번 차로와 k+1 번 차로 사이
+            if 0 <= b < len(B) and B[b].startswith("solid"):
+                solids += 1
+            if i < n:                                     # 중간 차로: 지나가는 동안 비어야 한다
+                fm = free[m][0] if m in free else 0.0
+                need = d_dec + (i + 1)*lon + LEAD_GAP_NOM
+                if fm < need:
+                    ok, _w = False, "%+d 중간 %.0f<%.0f" % (m, fm, need)
+                    break
+        if not ok:
+            why.append(_w)
+            continue
+        if fr < d_dec + n*lon + LEAD_GAP_NOM:             # 목표 차로에서 기동이라도 끝나야 한다
+            why.append("%+d:%.0f" % (r, fr))
+            continue
+        reach = d_dec + n*lon + OFF_PASS
+        if not lane_continues(station, r, reach):
+            why.append("%+d 차로 끊김" % r)
+            continue
+        if r != 0 and ja is not None and ja < reach + abs(r)*LANE_W_NOM/OFF_SLOPE + OFF_RET_MARGIN:
+            why.append("%+d 교차로 %.0fm" % (r, ja))
+            continue
+        score = fr - LANE_CHANGE_COST*n - LANE_SOLID_COST*solids + (LANE_PATH_BONUS if r == 0 else 0.0)
+        if best is None or score > best["score"]:
+            best = {"r": r, "n": n, "solids": solids, "off": L[k], "lon": lon,
+                    "d_dec": d_dec, "free": fr, "score": score, "slope": slope}
+    if best is None:
+        return None, "갈 차로 없음 [%s]" % " ".join(why)
+    if best["solids"] and want_gain:
+        # 실선을 넘어야 하는 계획이면, 아직 발동 여유가 남아 있는 동안 앞에서 점선으로 바뀌는지
+        # 본다. 바뀌면 거기까지 기다린다 (Stop165 실측 2026-09-12: 107 에서 실선을 넘어 나갔는데
+        # 130 부터 점선이었고 차는 165 에 있었다). 마지막 발동 지점 = 지금 차로 여유가 필요량과
+        # 같아지는 곳. 그 전에 점선이 안 나오면 실선을 넘는다.
+        s_last = station + cur_free - need_cur - 2.0
+        st_ = station + LANE_SCAN
+        while st_ <= s_last:
+            r2 = lane_at(st_)
+            n2 = solids_between(r2, r_cur, best["r"])
+            if n2 == 0:
+                return None, "실선 - station %.0f 부터 점선이라 기다림 (마지막 발동 %.0f)" % (st_, s_last)
+            st_ += LANE_SCAN
+    return best, ""
+
+
+def free_text(free):
+    return " ".join("%+d:%.0f" % (r, f) for r, (f, _o) in sorted(free.items()))
+
+
+def standoff_plan(objs, idx, station, o, gap, v, r_cur, off_now, pose=None):
+    """앞의 정지차 o (gap m 앞) 앞 standoff 에 서서 다차로 정지 기동으로 빠져나갈 수 있는가.
+    되면 (기동 횡거리 mag, standoff 거리), 아니면 None. standoff_room 의 다차로판이다."""
+    row = lane_at(station)
+    free = lane_free(objs, idx, station, row, pose)
+    if free is None:
+        return None
+    pl, _ = plan_lane(free, row, station, r_cur, OFF_SLOPE_SLOW, 0.0)
+    if pl is None:
+        return None
+    mag = abs(pl["off"] - off_now)
+    stand = avoid_standoff(o, mag)
+    st2 = station + gap - stand                         # 서게 될 자리
+    row2 = lane_at(st2)
+    if row2 is None or row2["junction"] or not row2["cs"]:
+        return None
+    pl2, _ = plan_lane(free_shift(free, st2 - station), row2, st2, r_cur, OFF_SLOPE_SLOW, 0.0)
+    if pl2 is None:                                      # (a) 정지 지점에서도 성립해야 한다
+        return None
+    # (b) 아직 그 자리에 설 수 있어야 한다. 한계 감속(DEC_MAX)으로 본다 - 앞차 속도법이
+    # LEAD_BRAKE 로 제동을 **시작하는** 거리가 정확히 stand + v^2/(2*LEAD_BRAKE) 라, 같은 값으로
+    # 재면 제동이 시작되는 순간 조건이 깨져 standoff 가 조용히 풀린다 (gen_203 실측 2026-09-12:
+    # [standoff 28m] 가 두 번 찍히고 사라져 범퍼 0.4 m 에 섰다). 한 번 잡은 standoff 는
+    # 호출부가 같은 앞차인 동안 들고 있는다 (standoff_hold).
+    if gap < stand + v*v/(2.0*abs(DEC_MAX)):
+        return None
+    return mag, stand
+
+
 def project_on_path(px, py, from_idx, span=70):
     """(px,py) 를 경로에 투영해 (경로상 거리, 횡거리) 를 준다. 못 찾으면 (None, None).
     현재 인덱스 앞쪽 span 구간만 본다 - 매 프레임 전 구간을 훑을 이유가 없다."""
@@ -1170,10 +1445,11 @@ def avoid_probe(objs, x, y, h, v, idx, station, sig_id, sig_st, now, off=0.0):
     후보 자체가 없으면 사유를 비워서 조용히 있는다."""
     # 1) 통로 안에 서 있는 차들을 경로상 거리 순으로 모은다
     stalled = []
+    _proj = project_signed if MULTI else project_on_path
     for o in objs:
         if o["kind"] != "차량":
             continue
-        s_o, d_o = project_on_path(o["x"], o["y"], idx)
+        s_o, d_o = _proj(o["x"], o["y"], idx)
         if s_o is None:
             continue
         # 복귀 판정용. project_on_path 는 앞쪽 70점만 보므로 지나친 뒤에는 못 찾는다.
@@ -1260,9 +1536,39 @@ def avoid_probe(objs, x, y, h, v, idx, station, sig_id, sig_st, now, off=0.0):
     # (standoff_ok 주석 참고). 상대속도가 0 이면 순항 기동의 시간 항이 필요 없다.
     # 기울기는 실제로 쓸 것을 넘긴다. 정지 기동은 OFF_SLOPE_SLOW 로 램프를 돌기
     # 때문에, 순항 기울기로 여유를 재면 성립하는 자리도 거부된다.
-    _so = avoid_offset(station, OFF_SLOPE_SLOW)
-    _stand = _so is not None and standoff_ok(near_o, near_gap, _so[2], now)
-    if near_gap < AVOID_DECIDE:
+    if MULTI:
+        # 다차로 계획. 여유 판정(결정 시점·중간 차로·차로 계속·교차로 전 복귀)은 전부
+        # plan_lane 안에 있다. 순항 -> 저속 -> standoff 순으로 성립하는 첫 것을 쓴다.
+        PLAN.clear()
+        _row = lane_at(station)
+        _fr = lane_free(objs, idx, station, _row, (x, y, h)) if _row is not None else None
+        if _fr is None:
+            return False, "차로표 없음/교차로 (station %.0f)" % station, None
+        _rc = PLAN_STATE["r"]
+        _pl, _w1 = plan_lane(_fr, _row, station, _rc, OFF_SLOPE, v)
+        _mode, _w2, _w3 = "cruise", "", ""
+        if _pl is None and v >= CREEP:
+            _pl, _w2 = plan_lane(_fr, _row, station, _rc, OFF_SLOPE_SLOW, v)
+            _mode = "slow"
+        if _pl is None:
+            _pl, _w3 = plan_lane(_fr, _row, station, _rc, OFF_SLOPE_SLOW, 0.0)
+            _mode = "standoff"
+            if _pl is not None and not standoff_ok(near_o, near_gap, abs(_pl["off"] - off), now):
+                return False, "정지 기동 자리 아님: 앞차 %.0fm(범퍼 %.1fm), 필요 %.1f, 정지관측 %.1fs [빈 거리 %s]" % (
+                    near_gap, bumper_gap(near_o, near_gap),
+                    avoid_standoff(near_o, abs(_pl["off"] - off)), static_held(near_o["id"], now),
+                    free_text(_fr)), None
+        if _pl is None:
+            return False, "순항: %s / 저속: %s / 정지: %s [빈 거리 %s]" % (
+                _w1, _w2 or "-", _w3, free_text(_fr)), None
+        PLAN.update(_pl)
+        PLAN["mode"], PLAN["free_txt"] = _mode, free_text(_fr)
+        _stand = _mode == "standoff"
+        _so = None
+    else:
+        _so = avoid_offset(station, OFF_SLOPE_SLOW)
+        _stand = _so is not None and standoff_ok(near_o, near_gap, _so[2], now)
+    if near_gap < AVOID_DECIDE and not MULTI:
         if not _stand:
             # 범퍼 여유를 같이 찍는다. near_gap 은 뒷축간이라 실제 여유가 4.8 m 짧다.
             # AVOID_DECIDE 를 그만큼 키우면 발동 창이 더 좁아지므로, 고치기 전에
@@ -1308,6 +1614,9 @@ def avoid_probe(objs, x, y, h, v, idx, station, sig_id, sig_st, now, off=0.0):
     # (천천히 나가기)을 버리고 급한 쪽을 택하게 된다.
     if _stand:
         t_lane = 0.0
+    elif MULTI:
+        # 차로 하나당 시간. 저속 기동은 SLOW_V_CAP 로 달리며 12 m 씩 옮긴다 (3.0 s).
+        t_lane = PLAN["lon"] / max((SLOW_V_CAP if PLAN["mode"] == "slow" else v), 1.0)
     else:
         t_lane = AVOID_LANE_LON / max(v, 1.0)
     need = AVOID_REAR_V * (t_lane + AVOID_REAR_HEAD)
@@ -1315,6 +1624,10 @@ def avoid_probe(objs, x, y, h, v, idx, station, sig_id, sig_st, now, off=0.0):
         return False, "필요 %.0fm > 관측 %.0fm (v %.1f m/s 로는 확인 불가)" % (
             need, AVOID_WATCH, v), None
 
+    if MULTI:
+        why += " [%s 계획: 차로 %+d -> %+d (%d칸, 실선 %d, 빈 %.0fm) 빈 거리 %s]" % (
+            {"cruise": "순항", "slow": "저속", "standoff": "정지"}[PLAN["mode"]],
+            PLAN_STATE["r"], PLAN["r"], PLAN["n"], PLAN["solids"], PLAN["free"], PLAN["free_txt"])
     return True, "앞차 %.0fm(줄 %d대) · 뒤 %.0fm 비어 있음 · 진입 %.1fs 필요 %.0fm%s" % (
         near_gap, len(chain), AVOID_WATCH, t_lane, need, why), near_o["id"]
 
@@ -1417,6 +1730,7 @@ avoid_target_id = None  # 지금 피하고 있는 물체
 avoid_sec_cur = None    # 지금 들어가 있는 회피 구간
 avoid_said_b = 0.0
 avoid_lock_until = -1e9  # 이 station 을 넘어야 재발동한다
+standoff_hold = None     # 다차로 모드: 잡아 둔 standoff {"id", "stand"} (standoff_plan 주석 참고)
 green_since = None       # 신호가 녹색으로 바뀐 시각
 prev_sig_id = 0          # 오프셋 중 관할 신호가 바뀌는지 보기 위한 직전 값
 t_start, last_log = time.time(), 0.0
@@ -1458,13 +1772,19 @@ try:
         log_traffic(state["objects"], t, x, y, h, path[idx][2])
 
         dt = t - prev[2]
-        if dt > 0.01:
+        _jumped = last_xy is not None and math.hypot(x - last_xy[0], y - last_xy[1]) > RESPAWN_JUMP
+        if dt > 0.01 and not _jumped:
             v = 0.7*v + 0.3*(math.hypot(x-prev[0], y-prev[1]) / dt)   # 위치 미분 + 평활
             prev = (x, y, t)
+        elif _jumped:
+            # 순간 이동한 프레임은 미분에서 뺀다. 넣으면 5~14 m 점프가 100~280 m/s 로 들어가
+            # 평활 뒤에도 v 8~10 이 되어 최대 제동이 나간다 (goalcone2 실측 2026-09-12, 리스폰 7회).
+            # 리스폰 뒤 실제 속도는 0 에 가까우므로 0 에서 다시 잰다.
+            v, prev = 0.0, (x, y, t)
         if last_xy is not None:
             _jump = math.hypot(x - last_xy[0], y - last_xy[1])
             if _jump > RESPAWN_JUMP:
-                print("!! [RESPAWN] 의심: 한 프레임에 %.1f m 이동 (%.1f,%.1f)->(%.1f,%.1f)"
+                print("!! [RESPAWN] 의심: 한 프레임에 %.1f m 이동 (%.1f,%.1f)->(%.1f,%.1f) - 속도 추정 0 에서 재시작"
                       % (_jump, last_xy[0], last_xy[1], x, y))
                 if ram is not None:
                     ram_halt = "리스폰 의심 (%.1f m 순간 이동)" % _jump
@@ -1543,17 +1863,40 @@ try:
         # 정지 기동 중에는 가장 짧게 본다. OFF_SLOPE_SLOW 0.27 을 내려면
         # steer = atan(2*WB*m/Ld) 이 Ld=4.0 에서 0.379 rad(한계의 69%)여야 하고,
         # Ld 가 길면 같은 기울기에 조향이 모자라 램프를 못 따라간다.
-        if off_slow:
+        if off_slow and not MULTI:
             Ld = LD_FLOOR
         tgt = len(path)-1
-        for j in range(idx, len(path)):
-            if math.hypot(path[j][0]-x, path[j][1]-y) >= Ld:
-                tgt = j; break
-        tx, ty = path[tgt][:2]
-        if off_cmd != 0.0:                             # 목표점을 법선으로 민다
-            _k = min(tgt + 1, len(path) - 1)
-            _ht = math.atan2(path[_k][1] - ty, path[_k][0] - tx)
-            tx, ty = tx - off_cmd*math.sin(_ht), ty + off_cmd*math.cos(_ht)
+        if MULTI and (off_cmd != 0.0 or off_tgt != 0.0):
+            # 다차로 모드: 전방주시점을 **오프셋을 준 경로** 위에서 찾는다.
+            # (1) 거리는 민 점까지 잰다. 원래 경로점까지 재면 오프셋(6.4)이 Ld(6.0)보다 클 때
+            #     모든 점이 Ld 밖이라 첫 점(옆·뒤)이 잡혀 조향이 ±0.55 로 포화한다 (실측
+            #     2026-09-12 slalom10, 정지 중 74 m).
+            # (2) 미는 양은 '지금 지령' 이 아니라 **그 점 자리에서의 램프 값** 이다. 지금 지령으로
+            #     밀면 짧은 Ld 에 램프 지연(3 m 안팎)이 통째로 횡오차가 되어 조향이 포화하고
+            #     차가 튄다 (실측 같은 날: 기울기 0.27, Ld 4 에서 횡오차 11 m, 중앙선 넘음).
+            #     램프 선 위의 점을 쫓게 하면 경로 추종과 같은 문제가 된다.
+            _dir = 1.0 if off_tgt > off_cmd else -1.0
+            _dofs = abs(off_tgt - off_cmd)
+
+            def _shifted(j):
+                _k = min(j + 1, len(path) - 1)
+                _ht = math.atan2(path[_k][1] - path[j][1], path[_k][0] - path[j][0])
+                _o = off_cmd + _dir*min(_dofs, _slope_now*max(0.0, path[j][2] - station_now))
+                return path[j][0] - _o*math.sin(_ht), path[j][1] + _o*math.cos(_ht)
+            for j in range(idx, len(path)):
+                _sx, _sy = _shifted(j)
+                if math.hypot(_sx - x, _sy - y) >= Ld:
+                    tgt = j; break
+            tx, ty = _shifted(tgt)
+        else:
+            for j in range(idx, len(path)):
+                if math.hypot(path[j][0]-x, path[j][1]-y) >= Ld:
+                    tgt = j; break
+            tx, ty = path[tgt][:2]
+            if off_cmd != 0.0:                             # 목표점을 법선으로 민다
+                _k = min(tgt + 1, len(path) - 1)
+                _ht = math.atan2(path[_k][1] - ty, path[_k][0] - tx)
+                tx, ty = tx - off_cmd*math.sin(_ht), ty + off_cmd*math.cos(_ht)
 
         alpha = norm(math.atan2(ty-y, tx-x) - h)
         dist  = max(1e-3, math.hypot(tx-x, ty-y))
@@ -1720,10 +2063,26 @@ try:
                 continue
             if ram is not None and o["id"] == ram["id"]:
                 continue                           # 4단계 대상에 한해서만 감속을 끈다
-            s_o, d_o = project_on_path(o["x"], o["y"], idx)
-            if s_o is None or abs(d_o - off_cmd) > corridor(o, LEAD_HALF_W):
-                continue                           # 옆 차로/맞은편은 걸러진다
-            gap = s_o - station
+            if MULTI:
+                # 부호 있는 횡거리로 본다 (두 칸 옆에 나가 있을 때 반대쪽 두 칸 옆 차가 통로에
+                # 잡히던 것을 막는다). 램프 중에는 '그 차 자리에 닿을 때의 오프셋' 으로
+                # 통로를 잡는다 - 중간 차로를 가로지르는 동안 그 차로의 차를 앞차로 보고
+                # 서 버리면 램프가 거리 기준이라 영영 못 나간다. 실물 지연(OFF_RAMP_LAG)만큼
+                # 늦게 도착한다고 보아 보수적으로 잰다.
+                s_o, d_o = project_signed(o["x"], o["y"], idx)
+                if s_o is None:
+                    continue
+                gap = s_o - station
+                _dir = 1.0 if off_tgt >= off_cmd else -1.0
+                _reach = max(0.0, gap - OFF_RAMP_LAG) * _slope_now
+                _off_at = off_cmd + _dir * min(abs(off_tgt - off_cmd), _reach)
+                if abs(d_o - _off_at) > corridor(o, LEAD_HALF_W):
+                    continue
+            else:
+                s_o, d_o = project_on_path(o["x"], o["y"], idx)
+                if s_o is None or abs(d_o - off_cmd) > corridor(o, LEAD_HALF_W):
+                    continue                           # 옆 차로/맞은편은 걸러진다
+                gap = s_o - station
             if not (0.0 < gap < LEAD_LOOK):
                 continue
             lead = (o, gap)
@@ -1742,22 +2101,38 @@ try:
             # 이미 옆으로 나가는 중(순항 발동)이면 걸지 않는다. 오프셋이 자라면 대상이
             # 통로에서 빠지는데, 그 전에 standoff 가 걸리면 기동 중에 감속한다
             # (실측: AvoidA 1회차 st 279~292 에서 v 7.65 -> 4.52).
-            _so = (avoid_offset(station, OFF_SLOPE_SLOW)
-                   if off_tgt == 0.0 and off_cmd == 0.0
-                   and is_static(o_lead["id"]) is True
-                   and standoff_room(station, o_lead, gap, v) else None)
-            if _so is not None:
-                _sd = avoid_standoff(o_lead, _so[2])
-                if _sd > want:
-                    want = _sd
-                    lead_note = " [standoff %.0fm]" % _sd
+            if MULTI:
+                # 다차로판. 옆 차로에 자리 잡고 있다가 거기서 또 막힌 경우도 standoff 를 잡는다.
+                _sp = (standoff_plan(state["objects"], idx, station, o_lead, gap, v,
+                                     PLAN_STATE["r"], off_cmd, (x, y, h))
+                       if off_tgt == off_cmd and is_static(o_lead["id"]) is True else None)
+                if _sp is not None:
+                    standoff_hold = {"id": o_lead["id"], "stand": _sp[1]}
+                elif standoff_hold is not None and standoff_hold["id"] == o_lead["id"] \
+                        and off_tgt == off_cmd:
+                    _sp = (None, standoff_hold["stand"])     # 한 번 잡은 standoff 는 유지한다
+                else:
+                    standoff_hold = None
+                _sd = _sp[1] if _sp is not None else None
+            else:
+                _so = (avoid_offset(station, OFF_SLOPE_SLOW)
+                       if off_tgt == 0.0 and off_cmd == 0.0
+                       and is_static(o_lead["id"]) is True
+                       and standoff_room(station, o_lead, gap, v) else None)
+                _sd = avoid_standoff(o_lead, _so[2]) if _so is not None else None
+            if _sd is not None and _sd > want:
+                want = _sd
+                lead_note = " [standoff %.0fm]" % _sd
             # 옆으로 빠지는 동안에는 앞차가 통로에 있어도 기어간다. 램프가 거리
             # 기준이라 v=0 이면 오프셋이 영영 안 자라기 때문이다. 평소 서던 자리
             # (범퍼 LEAD_BUMPER_GAP)까지만 허용하므로 지금보다 나빠지지 않는다.
             # 멈추라고 판단한 지점에서 실제로 멈추려면 제동거리가 필요하다. 예전에는
             # 범퍼 여유 1.0 에서 크립을 끊어, 관성으로 0.8 m 더 가 6.0 m 에 섰다
             # (want 6.8, 실측 2026-09-11 drive1).
-            if (off_tgt != 0.0 and avoid_target_id == o_lead["id"]
+            # 다차로 모드에서는 '옆 차로에서 원래 차로로 되돌아가는 계획' 도 기동이라
+            # off_tgt != 0 이 아니라 off_tgt != off_cmd 로 본다.
+            if (((off_tgt != off_cmd) if MULTI else (off_tgt != 0.0))
+                    and avoid_target_id == o_lead["id"]
                     and bumper_gap(o_lead, gap)
                         > LEAD_BUMPER_GAP + v*v/(2.0*abs(DEC_MAX))):
                 _cr = min(STANDOFF_CREEP, creep_cap())
@@ -1792,6 +2167,13 @@ try:
         else:
             # 달리는 중이었거나 애초에 잡은 앞차가 없다 - 예전처럼 아무것도 안 한다
             lead_seen, lead_lost_at = None, None
+
+        # 저속 기동(기울기 0.27, Ld 4.0)으로 달리며 옮기는 동안은 속도를 묶는다. 그 조향
+        # (0.379 rad, R 7.4 m)에서 4.0 m/s 면 횡가속 2.2 m/s^2 로 AVOID_A_LAT 안이다.
+        # 순항 7.9 로 그 조향을 내면 8.4 m/s^2 라 안 된다.
+        if MULTI and off_slow and off_cmd != off_tgt and v_t > SLOW_V_CAP:
+            v_t = SLOW_V_CAP
+            lead_note += " [저속 기동 %.1f]" % SLOW_V_CAP
 
         # 재출발 램프. 확인이 끝난 뒤에도 목표속도를 한 번에 올리지 않는다.
         # 확인이 틀렸을 때(가려졌던 것) 받는 속도를 줄이는 것이 목적이다.
@@ -1901,7 +2283,86 @@ try:
                       % (_why, station, v))
 
         # ---- 단계 B: 발동과 복귀 ----
-        if off_tgt == 0.0 and off_cmd == 0.0 and _ok and avoid_ok_since is not None \
+        if MULTI:
+            # ---- 다차로 계획 모드 (2026-09-12). 옛 분기 둘은 아래 elif 그대로다 ----
+            _row = lane_at(station)
+            # 안전망: 오프셋을 같은 방향 주행차로 묶음 안으로 자른다 (중앙선·보도 밖 금지).
+            # 오프셋 0 은 경로 그 자체라 손대지 않는다 (경로는 생성기가 차로 안에 그렸다).
+            if off_tgt != 0.0:
+                off_tgt = clamp_offset(_row, off_tgt)
+            if off_cmd != 0.0:
+                off_cmd = clamp_offset(_row, off_cmd)
+            _settled_now = (abs(off_cmd - off_tgt) <= OFF_SETTLED
+                            and abs(signed - off_cmd) <= OFF_ARRIVE)
+            _settled = _settled_now and abs(off_cmd) > OFF_SETTLED
+            if (_ok and PLAN and avoid_ok_since is not None and ram is None and ram_halt is None
+                    and t - avoid_ok_since >= AVOID_OBS and station >= avoid_lock_until
+                    and _settled_now and PLAN["r"] != PLAN_STATE["r"]):
+                _new = clamp_offset(_row, PLAN["off"])
+                _mode = PLAN["mode"]
+                print("** 회피 시작(다차로): 차로 %+d -> %+d, 오프셋 %+.2f -> %+.2f [%s 기동%s]"
+                      " (station %.0f, v %.1f m/s, 대상 id=%s, 실선 %d개) 빈 거리 %s"
+                      % (PLAN_STATE["r"], PLAN["r"], off_cmd, _new,
+                         {"cruise": "순항", "slow": "저속 %.1f m/s" % SLOW_V_CAP,
+                          "standoff": "정지"}[_mode],
+                         "" if _mode == "cruise" else " - 램프 %.2f, 목표점은 램프 선 위" % OFF_SLOPE_SLOW,
+                         station, v, _tid, PLAN["solids"], PLAN["free_txt"]))
+                if PLAN["solids"]:
+                    print("!!   실선을 넘는 계획이다 - 갈 데가 없어 감수한다 (항목 6 위험)")
+                avoid_side_sign = 1 if _new > off_cmd else -1
+                off_tgt, avoid_target_id, PLAN_STATE["r"] = _new, _tid, PLAN["r"]
+                off_slow = _mode != "cruise"
+                avoid_sec_cur = None
+                if PLAN["r"] == 0:
+                    avoid_lock_until = station + OFF_LOCK
+            elif off_tgt != 0.0 or off_cmd != 0.0:
+                if _row is None or _row["junction"] or not _row["cs"]:
+                    if t - avoid_said_b > 3.0:
+                        avoid_said_b = t
+                        print("!! 오프셋 유지 중 차로 확인 불가 (%s, station %.0f, 오프셋 %+.2f)"
+                              % ("표 없음" if _row is None else "교차로", station, off_cmd))
+                else:
+                    _k = PLAN_STATE["r"] + int(_row["my_lane"]) - 1
+                    if _settled:
+                        # 자리 잡은 뒤에는 저속 게인을 끈다 - Ld 4.0 으로 순항하면 안 된다.
+                        # 복귀 램프는 순항 기울기로 돈다 (아래 마감 계산도 그 전제다).
+                        off_slow = False
+                        if off_tgt != 0.0 and 0 <= _k < len(_row["cs"]):
+                            off_tgt = clamp_offset(_row, _row["cs"][_k])   # 차로 중심이 station 따라 움직인다
+                    _ramp = max(abs(off_cmd), abs(off_tgt)) / OFF_SLOPE
+                    _ja = _row["junc_ahead"]
+                    _left = None if _ja is None else _ja - max(_ramp, OFF_RAMP_REAL) - OFF_RET_MARGIN
+                    if off_tgt != 0.0 and _left is not None and _left <= 0.0:
+                        # 마감 복귀. 원래 차로가 막혀 있어도 간다 - 오프셋을 든 채 교차로에
+                        # 들어가는 것이 더 나쁘다 (옛 분기의 주석과 같은 근거).
+                        _fr = lane_free(state["objects"], idx, station, _row, (x, y, h))
+                        print("** 회피 복귀 시작(다차로): 교차로 %.0f m 앞 마감 (station %.0f, 오프셋 %+.2f) 빈 거리 %s"
+                              % (_ja, station, off_cmd, free_text(_fr) if _fr else "-"))
+                        off_tgt, avoid_target_id, PLAN_STATE["r"] = 0.0, None, 0
+                        off_slow = False
+                        avoid_lock_until = station + OFF_LOCK
+                    elif off_tgt != 0.0 and _settled and t - avoid_said_b > 0.5:
+                        # 조기 복귀: 원래 차로가 관측 상한까지 비었고 지나갈 차로도 비었다.
+                        # 옛 방식은 마감까지 옆 차로에 머물렀는데, 두 칸 밖에서 마감 복귀는
+                        # 47 m 가 들어 그 사이 새 차가 끼면 갇힌다. 비었을 때 돌아온다.
+                        avoid_said_b = t
+                        _fr = lane_free(state["objects"], idx, station, _row, (x, y, h))
+                        if _fr is not None and 0 in _fr and _fr[0][0] >= RETURN_FREE:
+                            _pr, _pw = plan_lane(_fr, _row, station, PLAN_STATE["r"], OFF_SLOPE, v,
+                                                 want_gain=False)
+                            # 실선을 넘어야 돌아갈 수 있으면 마감이 급하지 않은 한 기다린다 -
+                            # 실선은 보통 몇십 m 뒤에 점선으로 바뀐다 (road 429: 80~125 만 실선).
+                            if (_pr is not None and _pr["r"] == 0 and _pr["solids"]
+                                    and (_left is None or _left > RETURN_SOLID_WAIT)):
+                                _pr = None
+                            if _pr is not None and _pr["r"] == 0:
+                                print("** 회피 복귀 시작(다차로): 원래 차로 %.0f m 비었다 (station %.0f,"
+                                      " 오프셋 %+.2f, 실선 %d개) 빈 거리 %s"
+                                      % (_fr[0][0], station, off_cmd, _pr["solids"], free_text(_fr)))
+                                off_tgt, avoid_target_id, PLAN_STATE["r"] = 0.0, None, 0
+                                off_slow = False
+                                avoid_lock_until = station + OFF_LOCK
+        elif off_tgt == 0.0 and off_cmd == 0.0 and _ok and avoid_ok_since is not None \
                 and ram is None and ram_halt is None \
                 and t - avoid_ok_since >= AVOID_OBS and station >= avoid_lock_until:
             _side = avoid_offset(station,

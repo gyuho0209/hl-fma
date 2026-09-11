@@ -92,6 +92,15 @@
   right_mark  우 경계선 종류
   right_color 우 경계선 색
 
+  다차로 계획용 (2026-09-12 추가. 아래 넷은 **경로점 기준 부호 있는 횡거리**, + 가 운전석 좌측)
+  lane_cs     같은 방향 주행차로 **전부**의 중심 횡거리, 우측 차로부터 ';' 로 이어 쓴다.
+              my_lane 번째 값이 내 차로 중심이다 (경로가 차로 중앙이면 0 근처).
+  lane_ws     그 차로들의 폭 [m], 같은 순서
+  lane_bm     인접 차로 사이 경계선 종류 (n_lanes-1 개). k 번째 = k 번 차로와 k+1 번 차로 사이
+  drv_r       가장 우측 주행차로의 우측 가장자리 (그 너머는 보도·border)
+  drv_l       가장 좌측 주행차로의 좌측 가장자리 (= 중앙선. 그 너머는 반대 방향)
+              차체가 [drv_r, drv_l] 안에 있으면 중앙선도 보도도 안 밟는다.
+
   차로를 옮겨도 되는지는 **type** 으로 판단한다. broken = 넘어도 됨,
   solid / solid solid = 넘으면 안 됨.
 
@@ -162,7 +171,8 @@ FIELDS = ["station", "road_id", "s", "dir", "junction", "ambiguous", "junc_ahead
           "n_lanes", "my_lane", "xodr_lane", "my_t", "lane_w",
           "left_t", "right_t",
           "left_lane", "left_dt", "left_mark", "left_color",
-          "right_lane", "right_dt", "right_mark", "right_color"]
+          "right_lane", "right_dt", "right_mark", "right_color",
+          "lane_cs", "lane_ws", "lane_bm", "drv_r", "drv_l"]
 
 
 def load_junction_flag(path):
@@ -449,6 +459,20 @@ def main():
             nb = order[k - 1]
             row["right_lane"] = k
             row["right_dt"] = "%.2f" % abs(center[nb] - center[my])
+
+        # 다차로 계획용. 경로점 기준 부호 있는 횡거리로 적는다 (+ 운전석 좌측).
+        # +t 는 도로 heading 의 좌측이므로 dir=+1 이면 그대로, dir=-1 이면 뒤집는다.
+        offs = [d * (center[l] - t) for l in order]
+        wids = [net.lane_width(sec_lanes[str(l)], ds) for l in order]
+        # 인접 차로 사이 경계선 = 둘 중 안쪽(|id| 작은) 차로의 roadMark. order 는 우->좌
+        # 이고 우측통행에서 좌측이 안쪽이므로 order[i+1] 의 것이다 (위 left_mark 와 같은 규칙).
+        bms = [mark_at(marks, rid, s0, order[i + 1], ds)[0] or "none"
+               for i in range(len(order) - 1)]
+        row["lane_cs"] = ";".join("%.2f" % v for v in offs)
+        row["lane_ws"] = ";".join("%.2f" % v for v in wids)
+        row["lane_bm"] = ";".join(bms)
+        row["drv_r"] = "%.2f" % (offs[0] - wids[0] / 2.0)
+        row["drv_l"] = "%.2f" % (offs[-1] + wids[-1] / 2.0)
 
         rows.append(row)
 
