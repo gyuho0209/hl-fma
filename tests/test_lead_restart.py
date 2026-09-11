@@ -212,6 +212,24 @@ def straight_lanes(path, length=300.0, step=1.0, left_dt=3.2, lane_w=3.2):
             d += step
 
 
+class LadderCase(DriveHarness, unittest.TestCase):
+    """탈출 사다리 4단계 - 끝내 안 비키는 차 뒤에서 LADDER_T2 가 지나면 관통한다.
+
+    fake_vtd 도 VTD 처럼 충돌 물리가 없어 차체가 겹친 채 지나간다. 그래서 여기서
+    보는 것은 '물리' 가 아니라 '판정' 이다: 멈춘다 -> 신호가 안 잡는 막힘 시간을
+    센다 -> T2 에 대상 하나만 감속을 끄고 지나간다 -> 지나면 정상으로 돌아온다."""
+
+    def test_rams_through_a_car_that_never_moves(self):
+        spec = Lead()                               # act=None - 영구 정지
+        out, srv = self.drive(spec, 80)
+        self.assert_stopped(spec, out)
+        self.assertIn("4단계 관통 시도", out, out[-2000:])
+        self.assertIn("4단계 완료", out, out[-2000:])
+        passed = max(r[1] for r in srv.trace) - spec.station
+        self.assertGreater(passed, 5.0, "대상 앞으로 나가지 못했다 (%.1f m)" % passed)
+        self.assertNotIn("4단계 중단", out, out[-2000:])
+
+
 class LeadCase(DriveHarness, unittest.TestCase):
     """정지 차량 앞에서 서고 다시 출발하는지."""
 
@@ -220,9 +238,15 @@ class LeadCase(DriveHarness, unittest.TestCase):
         spec = Lead()
         out, srv = self.drive(spec, 25)
         self.assert_stopped(spec, out)
+        # 원점이 뒷축이라 trace 의 거리차는 뒷축간이다. 정작 따져야 하는 것은
+        # 범퍼 사이라 drive_ego_route.bumper_gap 과 같은 식으로 환산해 본다
+        # (fake_vtd 기본 length 4.394).
         gap = self.stopped_gap(srv, spec)
-        self.assertGreater(gap, 4.5, "너무 가까이 붙었다 (gap %.2f m)" % gap)
-        self.assertLess(gap, 8.0, "너무 멀리 섰다 (gap %.2f m)" % gap)
+        bump = gap - 3.808 - 0.35 * 4.394
+        self.assertGreater(bump, 0.5,
+                           "앞차에 너무 붙었다 (뒷축간 %.2f, 범퍼 %.2f m)" % (gap, bump))
+        self.assertLess(bump, 3.0,
+                        "너무 멀리 섰다 (뒷축간 %.2f, 범퍼 %.2f m)" % (gap, bump))
 
     def test_restarts_when_the_car_departs(self):
         spec = Lead(act="depart", u=2.0)
