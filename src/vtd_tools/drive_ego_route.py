@@ -28,20 +28,29 @@ IGNORE_TL = "--ignore-lights" in sys.argv          # 신호 무시하고 달리�
 import os as _os
 _base = _os.path.splitext(CSV_PATH)[0]
 
-def _pick(suffix, fallback, what):
-    own = _base + suffix
-    if _os.path.exists(own):
-        return own
-    fb = paths.data(fallback)
-    print("!! %s 자료가 이 경로 전용이 아니다: %s 없음 -> %s 로 대체" % (what, _os.path.basename(own), fallback))
-    print("!!   station 으로만 맞추므로 경로가 다르면 엉뚱한 지점을 가리킨다.")
-    print("!!   만들려면: ./bin/vtd %s %s %s" % (
-        "make_route_stops" if suffix == ".stops.csv" else "route_curvature",
-        _os.path.basename(CSV_PATH), _os.path.basename(own)))
-    return fb
+def _pick(suffix):
+    """이 경로 전용 표(<경로이름><suffix>)만 받는다. 없으면 None.
 
-STOPS_CSV = _pick(".stops.csv", "route_stops.csv", "정지선")
-CURV_CSV  = _pick(".curv.csv",  "route_curvature.csv", "도로 곡률")
+    예전에는 없으면 data/route_stops.csv · data/route_curvature.csv 로 **조용히 대체**
+    했다. 그건 8월 22일에 만든 다른 경로의 표라(첫 신호 정지선 305.70 / 신호 36~41,
+    이 코스는 223.76 / 54~59) station 으로만 맞추면 엉뚱한 곳에 서고 진짜 정지선은
+    지나친다. 곡률도 같다 - 실제 급커브에 순항 속도로 들어간다. '대체' 도 '끄기' 도
+    감점이지만, 모르는 채 틀린 표로 달리는 것이 가장 나쁘다. 주행 중에 발견하면 늦으니
+    시작할 때 크게 알리고 그 기능을 끈다 (2026-09-11, 당일 리허설에서 확인)."""
+    own = _base + suffix
+    return own if _os.path.exists(own) else None
+
+
+def _missing(lines, fix):
+    print("!" * 72)
+    for ln in lines:
+        print(ln)
+    print("!!   만들려면: %s" % fix)
+    print("!" * 72)
+
+
+STOPS_CSV = _pick(".stops.csv")
+CURV_CSV  = _pick(".curv.csv")
 TURN_CSV  = _base + ".turn.csv"      # 없으면 지시등을 끈다 (있으면만 쓴다)
 NO_CURV   = "--no-road-curv" in sys.argv   # 예전(경로 폴리라인) 곡률로 되돌리기
 # --camera : 전방 카메라(IG 창) 화면의 노면 색으로 제한속도를 정한다.
@@ -590,8 +599,26 @@ _n_real = len(path)
 for _k in range(1, int(GOAL_EXT) + 1):
     path.append((GOAL[0] + _k*math.cos(GOAL_H), GOAL[1] + _k*math.sin(GOAL_H),
                  GOAL[2] + _k))
-stops = [] if IGNORE_TL else load_stops(STOPS_CSV)
-curv  = [] if NO_CURV else load_curv(CURV_CSV)
+if IGNORE_TL:
+    stops = []
+elif STOPS_CSV is None:
+    _missing(["!! stops 표 없음 - 적색 정지 비활성 (항목 7 위험)",
+              "!!   %s 가 없다. 다른 경로의 표는 쓰지 않는다."
+              % _os.path.basename(_base + ".stops.csv")],
+             "./bin/vtd make_route_stops %s %s" % (CSV_PATH, _base + ".stops.csv"))
+    stops = []
+else:
+    stops = load_stops(STOPS_CSV)
+if NO_CURV:
+    curv = []
+elif CURV_CSV is None:
+    _missing(["!! curv 표 없음 - 도로 곡률 없이 폴리라인만 사용",
+              "!!   %s 가 없다. 다른 경로의 표는 쓰지 않는다."
+              % _os.path.basename(_base + ".curv.csv")],
+             "./bin/vtd route_curvature %s %s" % (CSV_PATH, _base + ".curv.csv"))
+    curv = []
+else:
+    curv = load_curv(CURV_CSV)
 
 
 def load_turns(p):
@@ -956,11 +983,13 @@ def road_radius(station, ahead=0.0):
     return best
 print("경로 %d점 로드: 시작(%.1f, %.1f) -> 종점(%.1f, %.1f)"
       % (_n_real, path[0][0], path[0][1], GOAL[0], GOAL[1]))
-print("정지선 %d곳 로드  (신호 처리 %s)" % (len(stops), "끔" if IGNORE_TL else "켬"))
+print("정지선 %d곳 로드  (신호 처리 %s)" % (
+    len(stops), "끔" if IGNORE_TL else ("켬" if stops else "!! 표 없음 - 적색 정지 비활성")))
 print("방향지시등 %d곳 로드 (좌 %d / 우 %d)"
       % (len(turns), sum(1 for t in turns if t[2] == 1),
          sum(1 for t in turns if t[2] == 2)))
-print("도로 곡률 %d점 로드  (%s)" % (len(curv), "경로 폴리라인 곡률 사용" if NO_CURV else "xodr 도로 곡률 참고"))
+print("도로 곡률 %d점 로드  (%s)" % (len(curv), "경로 폴리라인 곡률 사용" if NO_CURV or not curv
+                                      else "xodr 도로 곡률 참고"))
 if LOG_FILE:
     print("패킷 원본 기록: %s  (읽기: vtd probe_obj %s --csv)" % (LOG_PATH, LOG_PATH))
 
