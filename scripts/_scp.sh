@@ -21,12 +21,23 @@ cd "$SCP_GENERATOR" || { echo "!! scpGenerator 폴더가 없다: $SCP_GENERATOR"
 timeout 15 ./scpGenerator -S "$VTD_HOST" -p "$VTD_SCP_PORT" -w -i "$CMD" > "$OUT" 2>&1
 rc=$?
 
-# 실패 판정 셋. 하나라도 걸리면 실패다.
+# 성공 판정은 **"sendTestMessage" 가 찍혔는가 하나뿐**이다.
+# scpGenerator 의 종료코드도, 실패 문구도 판별력이 없다 (2026-09-11 실측, 자체 SCP
+# 서버를 띄워 재현):
+#                     종료코드  sendTestMessage  could not open
+#   즉시 성공              1          1               0
+#   재시도 후 성공         1          1               4     <- -w 가 연결될 때까지 재시도한다
+#   실패 (안 닿음)       124          0             다수
+# 성공해도 1 을 준다. 그리고 -w 는 연결될 때까지 재시도하므로 성공한 경우에도 앞선
+# 시도의 "could not open" 이 남는다. 처음 고칠 때(8744490) 종료코드와 실패 문구로
+# 판정했더니 성공마다 실패로 읽어 reload_scenario.sh 가 1단계에서 멈췄다.
 why=""
-[ "$rc" -eq 124 ] && why="15초 안에 안 끝났다 (연결 안 됨)"
-[ -z "$why" ] && [ "$rc" -ne 0 ] && why="scpGenerator 종료코드 $rc"
-[ -z "$why" ] && grep -qE "FATAL|could not open client port|waiting for connection" "$OUT" \
-    && why="연결 실패 (출력에 FATAL/could not open)"
+if ! grep -q "sendTestMessage" "$OUT"; then
+    if [ "$rc" -eq 124 ]; then why="15초 안에 연결 못 함"
+    elif grep -qE "FATAL|could not open client port" "$OUT"; then why="연결 실패 (출력에 FATAL/could not open)"
+    else why="명령을 보낸 흔적(sendTestMessage)이 없다 (종료코드 $rc)"
+    fi
+fi
 
 if [ -n "$why" ]; then
     echo "!! SCP 실패: $why" >&2
@@ -37,5 +48,5 @@ if [ -n "$why" ]; then
     exit 1
 fi
 
-grep -E "sendTestMessage|error|ERROR" "$OUT" || true
+grep -E "sendTestMessage|error|ERROR" "$OUT"
 exit 0

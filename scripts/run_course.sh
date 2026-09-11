@@ -6,10 +6,13 @@
 #   scripts/run_course.sh course.csv 7.9 --drive   # 점검 통과하면 바로 주행
 #
 # 입력은 대회가 주는 waypoint CSV (seq,x,y).
-# 출력은 셋 다 입력과 같은 폴더에 만든다.
+# 출력은 전부 입력과 같은 폴더에 만든다.
 #   <이름>.route.csv         주행 경로
 #   <이름>.route.stops.csv   정지선   (drive_ego_route 가 이름으로 자동으로 찾는다)
 #   <이름>.route.curv.csv    도로 곡률 (  "                                    )
+#   <이름>.route.turn.csv    지시등 구간
+#   <이름>.route.lanes.csv   차로 구성 (회피가 쓴다)
+#   <이름>.route.avoid.csv   회피 가능 구간 (없으면 회피가 꺼진다)
 #
 # 왜 스크립트인가: 이 셋을 손으로 순서대로 치면 60초인데, 15분 제한에서
 # 오타 한 번이 그보다 비싸다. 그리고 이상한 CSV 는 일찍 잡아야 한다.
@@ -60,6 +63,22 @@ say "3/4  도로 곡률 추출"
 say "3.5/4  방향지시등 구간 추출"
 "$VTD" route_turns "$ROUTE" "$BASE.route.turn.csv" || die "지시등 구간 추출 실패" \
     "대응: 이 파일 없이도 달릴 수는 있다. 지시등이 항상 소등될 뿐이다 (규정상 회전마다 -3점)."
+
+# 차로 표와 회피 구간표. 이 둘이 없으면 drive_ego_route 가 '횡오프셋 회피 비활성'
+# 경고만 찍고 달린다 - 막히면 탈출 사다리 2단계(순항 회피)를 건너뛰고 3단계(정지
+# 탈출)·4단계(관통, -6 감수)로 간다. 2026-09-11 까지 이 스크립트가 둘을 안 만들어서
+# 당일 경로로는 회피가 늘 꺼져 있었다.
+# avoid 는 lanes 를 읽으므로 순서가 이렇다. lanes 가 18초쯤 걸린다 (course 1159점).
+say "3.6/4  차로 표 추출"
+"$VTD" route_lanes "$ROUTE" || die "차로 표 추출 실패" \
+    "대응: 이 파일 없이도 달릴 수는 있다. 회피(탈출 사다리 2단계)가 꺼질 뿐이다." \
+    "      막히면 3단계 정지 탈출 / 4단계 관통(-6 감수)으로 간다." \
+    "      이 경우 3.7 단계(회피 구간표)도 만들 수 없으므로 건너뛰고 주행한다."
+
+say "3.7/4  회피 구간표 추출"
+"$VTD" route_avoid "$ROUTE" || die "회피 구간표 추출 실패" \
+    "대응: 이 파일 없이도 달릴 수는 있다. 회피(탈출 사다리 2단계)가 꺼질 뿐이다." \
+    "      막히면 3단계 정지 탈출 / 4단계 관통(-6 감수)으로 간다."
 
 say "4/4  점검"
 PYTHONPATH="$ROOT/src" python3 - "$SRC" "$ROUTE" "$BASE.route.stops.csv" "$BASE.route.curv.csv" <<'PY'
@@ -125,6 +144,8 @@ printf '  경로     %s\n' "$ROUTE"
 printf '  정지선   %s\n' "$BASE.route.stops.csv"
 printf '  곡률     %s\n' "$BASE.route.curv.csv"
 printf '  지시등   %s\n' "$BASE.route.turn.csv"
+printf '  차로     %s\n' "$BASE.route.lanes.csv"
+printf '  회피     %s\n' "$BASE.route.avoid.csv"
 
 if [ "$CHECK" -ne 0 ]; then
     printf '\n!! 점검에서 걸린 항목이 있다. 위를 보고 판단할 것.\n'
