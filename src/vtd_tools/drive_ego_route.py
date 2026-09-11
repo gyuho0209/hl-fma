@@ -893,6 +893,40 @@ def avoid_offset(st, slope=OFF_SLOPE):
     return sec, sec["side"], mag
 
 
+def avoid_offset_why(st, slope=OFF_SLOPE):
+    """avoid_offset 이 None 을 준 이유를 사람이 읽을 문장으로. 판정은 한 줄도 안 바꾼다 -
+    같은 조건을 같은 순서로 다시 볼 뿐이다 (진단 로그용, 2026-09-12)."""
+    sec = avoid_sec(st)
+    if sec is None:
+        return "회피 구간표 밖 (station %.1f)" % st
+    if sec["return_by"] is None:
+        return "구간 %.1f~%.1f 은 돌아올 차로가 없는 구간(return_by 없음)" % (sec["start"], sec["end"])
+    row = lane_at(st)
+    if row is None:
+        return "차로표 행 없음"
+    if row["junction"]:
+        return "교차로 안 (row.junction)"
+    dt = side_ok(row, sec["side"])
+    if dt is None:
+        _m = (row["left_mark"] if sec["side"] > 0 else row["right_mark"]) or "-"
+        return "side_ok 거부: %s쪽 경계 %s, dt=%s, my_lane=%s/n_lanes=%s" % (
+            "좌" if sec["side"] > 0 else "우", _m,
+            row["left_dt"] if sec["side"] > 0 else row["right_dt"], row["my_lane"], row["n_lanes"])
+    mag = min(max(dt, sec["off_min"]), sec["off_max"], OFF_MAX)
+    lane_change = mag / slope
+    if sec_needs_return(sec):
+        need = st + 2.0*lane_change + OFF_PASS
+        if need > sec["return_by"]:
+            return ("복귀 여유 부족: st %.1f + 2x램프 %.1f + OFF_PASS %.0f = %.1f > return_by %.1f (mag %.2f)"
+                    % (st, lane_change, OFF_PASS, need, sec["return_by"], mag))
+    else:
+        need = st + lane_change + OFF_PASS
+        if need > sec["end"]:
+            return ("구간 끝 여유 부족: st %.1f + 램프 %.1f + OFF_PASS %.0f = %.1f > end %.1f (mag %.2f)"
+                    % (st, lane_change, OFF_PASS, need, sec["end"], mag))
+    return "거부 사유 없음 (avoid_offset 과 불일치 - 확인 필요)"
+
+
 def standoff_room(st, o, gap, v):
     """앞차 o (gap m 앞) 를 standoff 로 세워서 지나갈 여유가 구간에 남았는가.
 
@@ -1875,7 +1909,9 @@ try:
             if _side is None:
                 if t - avoid_said_b > 5.0:
                     avoid_said_b = t
-                    print("-- 회피 조건은 섰으나 나갈 차로가 없다 (station %.0f)" % station)
+                    print("-- 회피 조건은 섰으나 나갈 차로가 없다 (station %.0f) - %s"
+                          % (station, avoid_offset_why(
+                              station, OFF_SLOPE_SLOW if v < CREEP else OFF_SLOPE)))
             else:
                 avoid_sec_cur, avoid_side_sign, _mag = _side
                 _nm = "좌" if avoid_side_sign > 0 else "우"
