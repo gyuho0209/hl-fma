@@ -34,8 +34,35 @@
   (1부의 주행 명령에는 `VTD_HOST` 가 없어서 로컬에서는 안 돈다).
 
 ---
+## 0-0) 2026-09-11 변경 — 랜선만 꽂으면 대회망이 자동으로 붙는다
+
+`vtd-race` 를 `autoconnect=yes` / 우선순위 100 으로 바꾸고, 학교망 `유선 연결 1` 은
+`autoconnect=no` 로 껐다. 랜선을 꽂는 순간 `enp4s0` 에 192.168.50.10 이 자동으로 붙는다.
+**당일 네트워크 명령은 없다. 랜선만 꽂는다.**
+
+- `setup_vtd_net.sh` 를 **실행하지 말 것.** 그 스크립트가 `connection.autoconnect no` 를
+  다시 박아 이 설정을 되돌린다. check_link 1·2·3·5 번이 FAIL 일 때만 쓴다.
+- 대회 후 학교망 복귀:
+  `sudo nmcli connection modify "유선 연결 1" connection.autoconnect yes`
+  `sudo nmcli connection modify vtd-race connection.autoconnect no`
+
+### 2026-09-11 밤 2대 실측 (wego ↔ auto 랜선 직결)
+
+콜드부팅(랜선 뽑고 재부팅) 후 랜선을 꽂아 확인했다.
+
+| 항목 | 결과 |
+|---|---|
+| 부팅 후 케이블 삽입 | `enp4s0 UP 192.168.50.10/24` 자동 |
+| check_link 1·2·3·5 | 전부 PASS (3번 "게이트웨이 경유 아님" 포함) |
+| check_link 6 (TCP 9910) | **PASS** |
+| check_link 7 (UDP 9912) | FAIL — 문서대로 정상, 무시 |
+| `bin/vtd probe_obj 5` | `접속: 192.168.50.11:9910`, 101 프레임 수신 |
+| ping | 4/4, 0.35 ms |
+| `env \| grep '^VTD_'` | 출력 없음 |
 
 ## 0) 랜선 연결 직후 — 링크 점검 (통과 3초 / 전단계 실패 6초)
+
+
 
 ```bash
 cd ~/vtd_ws_claude
